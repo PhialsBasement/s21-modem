@@ -1,0 +1,6 @@
+# Settings for s21-modem and s21-mmbridge (installed as /etc/conf.d/s21-modem and /etc/conf.d/s21-mmbridge).
+S21_CLIENT=/usr/lib/s21/client
+# The modem's working NV copy; seeded from the EFS partition when missing
+S21_NV=/var/lib/s21/nv/nv_data.bin
+S21_SLOT=0
+S21_LOG_DIR=/var/log/s21

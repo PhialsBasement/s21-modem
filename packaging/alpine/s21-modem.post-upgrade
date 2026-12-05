@@ -1,0 +1,8 @@
+#!/bin/sh
+# D-Bus activation of ModemManager starts the bridge instead (the real one can't drive this modem)
+install -Dm644 /usr/share/s21/org.freedesktop.ModemManager1.service \
+	/usr/local/share/dbus-1/system-services/org.freedesktop.ModemManager1.service
+rc-update -q del modemmanager default 2>/dev/null
+rc-update -q add s21-modem default
+rc-update -q add s21-mmbridge default
+exit 0

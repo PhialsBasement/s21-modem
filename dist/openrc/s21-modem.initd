@@ -1,0 +1,43 @@
+#!/sbin/openrc-run
+# Native modem: NV server, CP boot, modemd, radio on (s21-modem-stack), supervised: a CP crash
+# ends modemd, and supervise-daemon brings the whole stack up again.
+
+description="S21 modem: rfsd + native CP boot + modemd + radio on, restarted after a modem crash"
+
+: ${S21_CLIENT:=/usr/lib/s21/client}
+: ${S21_NV:=/var/lib/s21/nv/nv_data.bin}
+: ${S21_SLOT:=0}
+: ${S21_LOG_DIR:=/var/log/s21}
+
+EFS_PART=/dev/disk/by-partlabel/efs
+EFS_MOUNT=/run/s21-efs
+
+supervisor=supervise-daemon
+command=/usr/lib/s21/s21-modem-stack
+command_args="$S21_CLIENT $S21_NV $S21_SLOT $S21_LOG_DIR"
+respawn_delay=5
+respawn_max=0
+retry="TERM/15/KILL/2"
+
+depend() {
+	need localmount
+	after udev-postmount
+}
+
+# First boot: copy the modem's NV data from EFS (mounted read-only, never written)
+seed_nv() {
+	[ -f "$S21_NV" ] && return 0
+	ebegin "Copying NV data from EFS"
+	mkdir -p -m 0700 "$(dirname "$S21_NV")" "$EFS_MOUNT"
+	mount -o ro,noload "$EFS_PART" "$EFS_MOUNT" || { eend 1 "cannot mount $EFS_PART"; return 1; }
+	cp "$EFS_MOUNT/nv_data.bin" "$S21_NV.tmp" && cp "$EFS_MOUNT/nv_data.bin.md5" "$S21_NV.md5" \
+		&& mv "$S21_NV.tmp" "$S21_NV"
+	local copied=$?
+	umount "$EFS_MOUNT"
+	eend $copied "NV copy failed"
+}
+
+start_pre() {
+	checkpath -d -m 0700 "$S21_LOG_DIR"
+	seed_nv
+}

@@ -1,0 +1,15 @@
+# Mobile data through the S21 bridge; the bridge picks the APN for the SIM (apn_db)
+[connection]
+id=Mobile data
+type=gsm
+autoconnect=true
+
+[gsm]
+
+[ipv4]
+method=auto
+may-fail=true
+
+[ipv6]
+method=auto
+may-fail=true

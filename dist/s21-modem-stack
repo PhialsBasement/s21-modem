@@ -1,0 +1,47 @@
+#!/bin/sh
+# One bring-up of the modem: NV server, CP boot, modemd, radio on. Runs under supervise-daemon
+# (s21-modem): when modemd ends, e.g. after a CP crash, this exits and is respawned, and the
+# next run boots the CP again.
+#   s21-modem-stack CLIENT_DIR NV_FILE SLOT LOG_DIR
+CLIENT=$1 NV=$2 SLOT=$3 LOG_DIR=$4
+SOCKET=/run/modemd.umts_ipc$SLOT.sock
+SOCKET_WAIT_S=10
+rfsd= modemd=
+
+log() { echo "$(date '+%F %T') $*" >> "$LOG_DIR/modem-stack.log"; }
+
+stop_children() {
+	[ -n "$modemd" ] && kill "$modemd" 2>/dev/null
+	[ -n "$rfsd" ] && kill "$rfsd" 2>/dev/null
+	wait
+}
+trap 'stop_children; exit 0' TERM INT
+
+python3 -u "$CLIENT/rfsd.py" --nv "$NV" >> "$LOG_DIR/rfsd.log" 2>&1 &
+rfsd=$!
+
+log "booting the CP"
+if ! python3 -u "$CLIENT/cpboot.py" --nv "$NV" > "$LOG_DIR/cpboot.log" 2>&1; then
+	log "CP boot failed (see cpboot.log)"
+	stop_children
+	exit 1
+fi
+
+rm -f "$SOCKET"                       # a crashed modemd leaves it: wait for the new one
+python3 -u "$CLIENT/modemd.py" --dev "/dev/umts_ipc$SLOT" >> "$LOG_DIR/modemd.log" 2>&1 &
+modemd=$!
+waited=0
+while [ ! -S "$SOCKET" ] && [ $waited -lt $SOCKET_WAIT_S ]; do
+	sleep 1
+	waited=$((waited + 1))
+done
+
+# not registering yet (no coverage) is fine: modemd is up either way
+python3 -u "$CLIENT/radio_on.py" --slot "$SLOT" > "$LOG_DIR/radio_on.log" 2>&1
+log "modem up"
+
+wait "$modemd"
+log "modemd ended (status $?): restarting the modem"
+modemd=
+stop_children
+exit 1

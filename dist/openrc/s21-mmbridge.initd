@@ -1,0 +1,30 @@
+#!/sbin/openrc-run
+# The S21 modem as ModemManager on D-Bus, for Plasma Mobile's cellular settings, dialer and SMS.
+
+description="S21 modem as ModemManager (mm_bridge)"
+
+: ${S21_CLIENT:=/usr/lib/s21/client}
+: ${S21_SLOT:=0}
+: ${S21_LOG_DIR:=/var/log/s21}
+
+command=/usr/bin/python3
+command_args="-u $S21_CLIENT/mm_bridge.py --slot $S21_SLOT"
+# respawned when it exits after losing the modem (CP crash), so it reconnects and re-registers
+supervisor=supervise-daemon
+respawn_delay=3
+respawn_max=0
+output_log="$S21_LOG_DIR/mmbridge.log"
+error_log="$S21_LOG_DIR/mmbridge.log"
+
+depend() {
+	need dbus s21-modem
+	before tinydm display-manager
+}
+
+start_pre() {
+	# The real ModemManager gets D-Bus-activated if a client asks for the name before we hold
+	# it, and it can't drive this modem: take the name back.
+	service_started modemmanager && rc-service modemmanager stop
+	pkill -x ModemManager 2>/dev/null
+	return 0
+}

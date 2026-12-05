@@ -1,0 +1,7 @@
+# Install as /usr/local/share/dbus-1/system-services/org.freedesktop.ModemManager1.service.
+# dbus searches /usr/local/share before /usr/share, so this replaces ModemManager's activation:
+# clients asking for ModemManager get the S21 bridge (the real ModemManager can't drive this modem).
+[D-BUS Service]
+Name=org.freedesktop.ModemManager1
+Exec=/sbin/rc-service s21-mmbridge start
+User=root

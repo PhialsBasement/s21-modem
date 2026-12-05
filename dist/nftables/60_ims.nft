@@ -1,0 +1,8 @@
+# Inbound IMS traffic on the modem's rmnet interfaces (install as /etc/nftables.d/60_ims.nft).
+# pmOS drops new inbound connections; incoming calls need the network to reach us.
+table inet filter {
+	chain input {
+		iifname "rmnet*" meta ipsec exists accept comment "IMS SIP from the P-CSCF, arriving through our IPsec SAs"
+		iifname "rmnet*" udp dport 50000-50040 accept comment "IMS call media: RTP/RTCP on login_call.RTP_PORTS"
+	}
+}
