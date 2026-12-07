@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: t2s <t2s@invalid>
+Date: Tue, 17 Nov 2026 23:47:01 +0100
+Subject: [PATCH] drm/scheduler: kill entity jobs asynchronously
+
+Backport of the kill path of upstream 2fdb8a8f07c2 ("drm/scheduler: rework
+entity flush, kill and fini", 6.2) plus the reference fix on the not-added
+path, adapted to the 5.4 dependency() hook.
+
+Bug on r22: when a process exits with jobs still queued (SIGKILL),
+drm_sched_entity_kill_jobs() waits uninterruptibly with dma_fence_wait() for
+each job's dependencies. It runs from drm_release(), which in 5.4 holds
+drm_global_mutex, so a dependency that never signals (lost fence after a GPU
+fault) leaves the dying process in D state and blocks every new open of any
+DRM node (drm_stub_open).
+
+Now killed jobs are chained behind each other with fence callbacks; a work
+item walks the remaining dependencies with callbacks and finally signals the
+finished fence and frees the job (free_job may sleep). The dependency hook is
+called with a NULL entity because the entity can be gone by then (panfrost,
+the only drm_sched user in this config, ignores it).
+
+Adds struct drm_sched_job::kill_work: gpu-sched.ko and panfrost.ko must be
+rebuilt together (both are part of the kernel package).
+---
+ drivers/gpu/drm/scheduler/sched_entity.c | 80 ++++++++++++++++--------
+ include/drm/gpu_scheduler.h              |  1 +
+ 2 files changed, 55 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/gpu/drm/scheduler/sched_entity.c b/drivers/gpu/drm/scheduler/sched_entity.c
+index d9b20bb..0a9a335 100644
+--- a/drivers/gpu/drm/scheduler/sched_entity.c
++++ b/drivers/gpu/drm/scheduler/sched_entity.c
+@@ -205,13 +205,46 @@ long drm_sched_entity_flush(struct drm_sched_entity *entity, long timeout)
+ }
+ EXPORT_SYMBOL(drm_sched_entity_flush);
+ 
++static void drm_sched_entity_kill_jobs_cb(struct dma_fence *f,
++					  struct dma_fence_cb *cb);
++
++/*
++ * Wait for the remaining dependencies of a killed job asynchronously (fence
++ * callbacks), then signal its finished fence and free it. Runs from a work item
++ * because free_job() may sleep. Upstream does the same since 6.2
++ * ("drm/scheduler: rework entity flush, kill and fini"); the old code waited
++ * synchronously with dma_fence_wait() inside drm_release(), under the DRM
++ * global mutex, so a dependency that never signalled blocked every DRM open.
++ * The entity may be freed already, so the dependency hook gets NULL (panfrost
++ * does not use it).
++ */
++static void drm_sched_entity_kill_jobs_work(struct work_struct *wrk)
++{
++	struct drm_sched_job *job = container_of(wrk, struct drm_sched_job,
++						 kill_work);
++	struct dma_fence *f;
++
++	while ((f = job->sched->ops->dependency(job, NULL))) {
++		/* The reference on f is dropped by the callback. */
++		if (!dma_fence_add_callback(f, &job->finish_cb,
++					    drm_sched_entity_kill_jobs_cb))
++			return;
++
++		dma_fence_put(f);
++	}
++
++	drm_sched_fence_finished(job->s_fence);
++	WARN_ON(job->s_fence->parent);
++	job->sched->ops->free_job(job);
++}
++
+ /**
+- * drm_sched_entity_kill_jobs - helper for drm_sched_entity_kill_jobs
++ * drm_sched_entity_kill_jobs_cb - helper for drm_sched_entity_kill_jobs
+  *
+- * @f: signaled fence
++ * @f: signaled fence (a reference owned by the callback), or NULL
+  * @cb: our callback structure
+  *
+- * Signal the scheduler finished fence when the entity in question is killed.
++ * Continue killing the job from process context.
+  */
+ static void drm_sched_entity_kill_jobs_cb(struct dma_fence *f,
+ 					  struct dma_fence_cb *cb)
+@@ -219,9 +252,8 @@ static void drm_sched_entity_kill_jobs_cb(struct dma_fence *f,
+ 	struct drm_sched_job *job = container_of(cb, struct drm_sched_job,
+ 						 finish_cb);
+ 
+-	drm_sched_fence_finished(job->s_fence);
+-	WARN_ON(job->s_fence->parent);
+-	job->sched->ops->free_job(job);
++	dma_fence_put(f);
++	schedule_work(&job->kill_work);
+ }
+ 
+ /**
+@@ -235,37 +267,33 @@ static void drm_sched_entity_kill_jobs_cb(struct dma_fence *f,
+ static void drm_sched_entity_kill_jobs(struct drm_sched_entity *entity)
+ {
+ 	struct drm_sched_job *job;
+-	struct dma_fence *f;
+-	int r;
++	struct dma_fence *prev;
+ 
++	/*
++	 * Chain each killed job behind the previous one (the first behind
++	 * entity->last_scheduled, which may be NULL when the pipe was hung
++	 * by an older entity); dependencies are waited for asynchronously
++	 * in drm_sched_entity_kill_jobs_work().
++	 */
++	prev = dma_fence_get(entity->last_scheduled);
+ 	while ((job = to_drm_sched_job(spsc_queue_pop(&entity->job_queue)))) {
+ 		struct drm_sched_fence *s_fence = job->s_fence;
+ 
+-		/* Wait for all dependencies to avoid data corruptions */
+-		while ((f = job->sched->ops->dependency(job, entity)))
+-			dma_fence_wait(f, false);
+-
+ 		drm_sched_fence_scheduled(s_fence);
+ 		dma_fence_set_error(&s_fence->finished, -ESRCH);
+ 
+-		/*
+-		 * When pipe is hanged by older entity, new entity might
+-		 * not even have chance to submit it's first job to HW
+-		 * and so entity->last_scheduled will remain NULL
+-		 */
+-		if (!entity->last_scheduled) {
++		INIT_WORK(&job->kill_work, drm_sched_entity_kill_jobs_work);
++		dma_fence_get(&s_fence->finished);
++		if (!prev || dma_fence_add_callback(prev, &job->finish_cb,
++						    drm_sched_entity_kill_jobs_cb)) {
++			/* not added (NULL or already signalled): drop prev now */
++			dma_fence_put(prev);
+ 			drm_sched_entity_kill_jobs_cb(NULL, &job->finish_cb);
+-			continue;
+ 		}
+ 
+-		r = dma_fence_add_callback(entity->last_scheduled,
+-					   &job->finish_cb,
+-					   drm_sched_entity_kill_jobs_cb);
+-		if (r == -ENOENT)
+-			drm_sched_entity_kill_jobs_cb(NULL, &job->finish_cb);
+-		else if (r)
+-			DRM_ERROR("fence add callback failed (%d)\n", r);
++		prev = &s_fence->finished;
+ 	}
++	dma_fence_put(prev);
+ }
+ 
+ /**
+diff --git a/include/drm/gpu_scheduler.h b/include/drm/gpu_scheduler.h
+index 57b4121..2b72bd5 100644
+--- a/include/drm/gpu_scheduler.h
++++ b/include/drm/gpu_scheduler.h
+@@ -191,6 +191,7 @@ struct drm_sched_job {
+ 	enum drm_sched_priority		s_priority;
+ 	struct drm_sched_entity  *entity;
+ 	struct dma_fence_cb		cb;
++	struct work_struct		kill_work;
+ };
+ 
+ static inline bool drm_sched_invalidate_job(struct drm_sched_job *s_job,

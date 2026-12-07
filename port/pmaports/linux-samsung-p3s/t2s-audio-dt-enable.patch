@@ -1,0 +1,63 @@
+t2s: add t2s_dt_enable, a runtime enabler for the disabled ABOX/VTS DT nodes
+
+diff --git a/sound/soc/samsung/Makefile b/sound/soc/samsung/Makefile
+index 0eb5872..732c09f 100644
+--- a/sound/soc/samsung/Makefile
++++ b/sound/soc/samsung/Makefile
+@@ -71,3 +71,4 @@ obj-$(CONFIG_SND_SOC_ARNDALE_RT5631_ALC5631) += snd-soc-arndale-rt5631.o
+ obj-$(CONFIG_SND_SOC_SAMSUNG_TM2_WM5110) += snd-soc-tm2-wm5110.o
+ obj-$(CONFIG_SND_SOC_SAMSUNG_EXYNOS2100_MADERA) += exynos2100_madera.o
+ obj-$(CONFIG_SND_SOC_SAMSUNG_UNBOUND_PRINCE) += unbound_prince.o
++obj-$(CONFIG_SND_SOC_SAMSUNG_UNBOUND_PRINCE) += t2s_dt_enable.o
+diff --git a/sound/soc/samsung/t2s_dt_enable.c b/sound/soc/samsung/t2s_dt_enable.c
+new file mode 100644
+index 0000000..ca191b0
+--- /dev/null
++++ b/sound/soc/samsung/t2s_dt_enable.c
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Galaxy S21+ (t2s): the exynos2100 base DTB ships the ABOX audio subsystem and
++ * VTS (DMIC/voice trigger) nodes disabled and the stock DTBO does not enable
++ * them. They live in vendor_boot (DTB) and their drivers in the initramfs, so
++ * this helper marks the given nodes "okay" and creates their platform devices
++ * at runtime, once userspace (t2s-audio service) has made that safe.
++ * Usage: modprobe t2s_dt_enable nodes=/vts@0x15510000[,/abox@18c50000]
++ */
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/slab.h>
++
++static char *nodes[8] = { "/abox@18c50000" };
++static int nnodes = 1;
++module_param_array(nodes, charp, &nnodes, 0444);
++
++static int __init t2s_dt_enable_init(void)
++{
++	int i;
++
++	for (i = 0; i < nnodes; i++) {
++		struct device_node *np = of_find_node_by_path(nodes[i]);
++		struct property *p;
++		struct platform_device *pdev;
++
++		if (!np) {
++			pr_err("t2s_dt_enable: %s not found\n", nodes[i]);
++			continue;
++		}
++		p = of_find_property(np, "status", NULL);
++		if (p) {
++			p->value = kstrdup("okay", GFP_KERNEL);
++			p->length = 5;
++		}
++		pdev = of_platform_device_create(np, NULL, NULL);
++		pr_info("t2s_dt_enable: %s -> %s\n", nodes[i],
++			pdev ? dev_name(&pdev->dev) : "(not created)");
++	}
++	return 0;
++}
++module_init(t2s_dt_enable_init);
++static void __exit t2s_dt_enable_exit(void) { }
++module_exit(t2s_dt_enable_exit);
++MODULE_LICENSE("GPL");

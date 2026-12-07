@@ -1,0 +1,126 @@
+From: s21plus-pmos
+Subject: [PATCH] drm/panfrost: exynos: no TMU/ACPM calls from the devfreq target
+
+Applies on top of panfrost-g78-dvfs.patch (incremental; keep both).
+
+panfrost_exynos_target() called thermal_zone_get_temp(G3D) on every
+devfreq poll (32 ms). On Exynos 2100 that ends in exynos_get_temp(): it
+takes the exynos_tmu data->lock (also held by the thermal_G3D kthread
+around ACPM IPC and gpu_cooling calls) and issues a blocking, polled
+ACPM IPC. So GPU DVFS waited on the thermal thread, and the TMU ACPM
+channel got ~30 extra IPCs/s on top of the stock ~1/s. On 2026-11-14
+02:53 thermal_G3D stalled while holding that mutex under glmark2 and the
+machine went down with devfreq_monitor blocked behind it.
+
+- Read the temperature the thermal core cached at the G3D zone's last
+  update (tz->temperature, refreshed by thermal_G3D every 1 s / 100 ms
+  when PI control is on). Same 85/95 C caps, no lock, no IPC.
+- Serialize cal_dfs_set_rate() with runtime PM through a mutex and a
+  powered flag instead of the racy pm_runtime_active() check.
+No clock change: max stays at 858 MHz, OPPs and governor unchanged.
+---
+diff -ruN a/drivers/gpu/drm/panfrost/panfrost_devfreq.c b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.c
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+@@ -100,6 +100,17 @@
+ #define T2S_TEMP_SOFT	85000	/* m°C: cap at gpu_sustainable_clock */
+ #define T2S_TEMP_HARD	95000	/* m°C: cap at gpu_dvfs_start_clock */
+ 
++/*
++ * Never call thermal_zone_get_temp() from here. On Exynos it ends in
++ * exynos_get_temp(), which takes the exynos_tmu mutex (also held by the
++ * thermal_G3D kthread around its own ACPM IPC and cooling calls) and does
++ * a blocking ACPM IPC. Doing that from devfreq_monitor every poll put a
++ * TMU IPC on the ACPM channel ~30 times a second and made GPU DVFS wait on
++ * the thermal thread (2026-11-14 02:53 panic). Use the temperature that
++ * the thermal core cached at the zone's last update instead: the G3D zone
++ * is polled by thermal_G3D every 1 s (100 ms once PI control is on), so
++ * the value is at most 1 s old. Plain int read, no lock, no IPC.
++ */
+ static unsigned long panfrost_exynos_thermal_cap(struct panfrost_device *pfdev,
+ 						 unsigned long khz)
+ {
+@@ -107,8 +118,10 @@
+ 	int temp;
+ 	u32 cap;
+ 
+-	if (IS_ERR_OR_NULL(pfdev->devfreq.tz) ||
+-	    thermal_zone_get_temp(pfdev->devfreq.tz, &temp))
++	if (IS_ERR_OR_NULL(pfdev->devfreq.tz))
++		return khz;
++	temp = READ_ONCE(pfdev->devfreq.tz->temperature);
++	if (temp <= 0)	/* not updated yet, or THERMAL_TEMP_INVALID */
+ 		return khz;
+ 	if (temp >= T2S_TEMP_HARD &&
+ 	    !of_property_read_u32(np, "gpu_dvfs_start_clock", &cap))
+@@ -174,14 +187,18 @@
+ 	}
+ 
+ 	/*
+-	 * Devfreq is suspended before runtime suspend, so the domain is on
+-	 * here; skip the write anyway if it is not, resume reapplies it.
++	 * Devfreq is suspended before runtime suspend, but a sysfs write can
++	 * still get here: only touch ACPM while resume/suspend say the power
++	 * domain is on (powered is changed under the same mutex); resume
++	 * reapplies cur_freq.
+ 	 */
+-	if (rate != pfdev->devfreq.cur_freq && pm_runtime_active(dev))
++	mutex_lock(&pfdev->devfreq.exynos_lock);
++	if (rate != pfdev->devfreq.cur_freq && pfdev->devfreq.powered)
+ 		err = panfrost_exynos_set_rate(pfdev, rate);
+ 	if (!err)
+ 		pfdev->devfreq.cur_freq = rate;
+ 	*freq = pfdev->devfreq.cur_freq;
++	mutex_unlock(&pfdev->devfreq.exynos_lock);
+ 	return err;
+ }
+ 
+@@ -356,6 +373,9 @@
+ 		return 0;
+ 	}
+ 
++	mutex_init(&pfdev->devfreq.exynos_lock);
++	pfdev->devfreq.powered = true;	/* probe runs with the GPU powered */
++
+ 	pfdev->devfreq.tz = thermal_zone_get_zone_by_name("G3D");
+ 	if (IS_ERR(pfdev->devfreq.tz))
+ 		pfdev->devfreq.tz = NULL;
+@@ -414,8 +434,12 @@
+ 		pfdev->devfreq.slot[i].busy = false;
+ 
+ 	/* the power domain was off: ACPM may have dropped the G3D rate */
+-	if (pfdev->devfreq.cal_id)
++	if (pfdev->devfreq.cal_id) {
++		mutex_lock(&pfdev->devfreq.exynos_lock);
++		pfdev->devfreq.powered = true;
+ 		panfrost_exynos_set_rate(pfdev, pfdev->devfreq.cur_freq);
++		mutex_unlock(&pfdev->devfreq.exynos_lock);
++	}
+ 
+ 	devfreq_resume_device(pfdev->devfreq.devfreq);
+ }
+@@ -426,6 +450,11 @@
+ 		return;
+ 
+ 	devfreq_suspend_device(pfdev->devfreq.devfreq);
++	if (pfdev->devfreq.cal_id) {
++		mutex_lock(&pfdev->devfreq.exynos_lock);
++		pfdev->devfreq.powered = false;
++		mutex_unlock(&pfdev->devfreq.exynos_lock);
++	}
+ 	if (pfdev->devfreq.mif_qos)
+ 		exynos_pm_qos_update_request(pfdev->devfreq.mif_qos, 0);
+ }
+diff -ruN a/drivers/gpu/drm/panfrost/panfrost_device.h b/drivers/gpu/drm/panfrost/panfrost_device.h
+--- a/drivers/gpu/drm/panfrost/panfrost_device.h
++++ b/drivers/gpu/drm/panfrost/panfrost_device.h
+@@ -109,6 +109,9 @@
+ 		s32 opp_mif_khz[16];
+ 		struct exynos_pm_qos_request *mif_qos;
+ 		struct thermal_zone_device *tz;
++		/* serializes cal_dfs_set_rate() with runtime PM */
++		struct mutex exynos_lock;
++		bool powered;
+ 	} devfreq;
+ };
+ 

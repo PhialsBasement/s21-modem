@@ -1,0 +1,465 @@
+Bluetooth: hci_sock: restore HCI sockets disabled by the Samsung G990EXXSBFXJ2 import
+
+ProtonKernel commit a06663fe5804 ("net: Import from G990EXXSBFXJ2") commented out the bodies of
+hci_sock_create/release/bind/getname and helpers, so every HCI socket came back with sk == NULL
+and bt_sock_reclassify_lock() hit BUG_ON(!sk) (af_bluetooth.c:71). This restores the file from
+the commit before the import (b849a38e187d); the import changed nothing else in it.
+
+--- a/net/bluetooth/hci_sock.c	2026-11-13 13:45:27.868533901 +0100
++++ b/net/bluetooth/hci_sock.c	2026-11-13 13:45:27.871466729 +0100
+@@ -39,7 +39,7 @@
+ static LIST_HEAD(mgmt_chan_list);
+ static DEFINE_MUTEX(mgmt_chan_list_lock);
+ 
+-// static DEFINE_IDA(sock_cookie_ida);
++static DEFINE_IDA(sock_cookie_ida);
+ 
+ static atomic_t monitor_promisc = ATOMIC_INIT(0);
+ 
+@@ -94,7 +94,7 @@
+ {
+ 	return hci_pi(sk)->cookie;
+ }
+-/*
++
+ static bool hci_sock_gen_cookie(struct sock *sk)
+ {
+ 	int id = hci_pi(sk)->cookie;
+@@ -121,7 +121,7 @@
+ 		ida_simple_remove(&sock_cookie_ida, id);
+ 	}
+ }
+-*/
++
+ static inline int hci_test_bit(int nr, const void *addr)
+ {
+ 	return *((const __u32 *) addr + (nr >> 5)) & ((__u32) 1 << (nr & 31));
+@@ -491,7 +491,7 @@
+ 
+ 	return skb;
+ }
+-/*
++
+ static struct sk_buff *create_monitor_ctrl_open(struct sock *sk)
+ {
+ 	struct hci_mon_hdr *hdr;
+@@ -500,7 +500,7 @@
+ 	u8 ver[3];
+ 	u32 flags;
+ 
+-	// No message needed when cookie is not present
++	/* No message needed when cookie is not present */
+ 	if (!hci_pi(sk)->cookie)
+ 		return NULL;
+ 
+@@ -520,7 +520,7 @@
+ 		mgmt_fill_version_info(ver);
+ 		break;
+ 	default:
+-		// No message for unsupported format
++		/* No message for unsupported format */
+ 		return NULL;
+ 	}
+ 
+@@ -555,7 +555,7 @@
+ 	struct hci_mon_hdr *hdr;
+ 	struct sk_buff *skb;
+ 
+-	// No message needed when cookie is not present
++	/* No message needed when cookie is not present */
+ 	if (!hci_pi(sk)->cookie)
+ 		return NULL;
+ 
+@@ -565,7 +565,7 @@
+ 	case HCI_CHANNEL_CONTROL:
+ 		break;
+ 	default:
+-		// No message for unsupported format
++		/* No message for unsupported format */
+ 		return NULL;
+ 	}
+ 
+@@ -587,7 +587,7 @@
+ 
+ 	return skb;
+ }
+-*/
++
+ static struct sk_buff *create_monitor_ctrl_command(struct sock *sk, u16 index,
+ 						   u16 opcode, u16 len,
+ 						   const void *buf)
+@@ -614,7 +614,7 @@
+ 
+ 	return skb;
+ }
+-/*
++
+ static void __printf(2, 3)
+ send_monitor_note(struct sock *sk, const char *fmt, ...)
+ {
+@@ -708,7 +708,7 @@
+ 
+ 	read_unlock(&hci_sk_list.lock);
+ }
+-*/
++
+ /* Generate internal stack event */
+ static void hci_si_event(struct hci_dev *hdev, int type, int dlen, void *data)
+ {
+@@ -828,7 +828,6 @@
+ 
+ static int hci_sock_release(struct socket *sock)
+ {
+-    /*
+ 	struct sock *sk = sock->sk;
+ 	struct hci_dev *hdev;
+ 	struct sk_buff *skb;
+@@ -847,7 +846,7 @@
+ 	case HCI_CHANNEL_RAW:
+ 	case HCI_CHANNEL_USER:
+ 	case HCI_CHANNEL_CONTROL:
+-		// Send event to monitor
++		/* Send event to monitor */
+ 		skb = create_monitor_ctrl_close(sk);
+ 		if (skb) {
+ 			hci_send_to_channel(HCI_CHANNEL_MONITOR, skb,
+@@ -864,15 +863,15 @@
+ 	hdev = hci_pi(sk)->hdev;
+ 	if (hdev) {
+ 		if (hci_pi(sk)->channel == HCI_CHANNEL_USER) {
+-			// When releasing a user channel exclusive access,
+-			// call hci_dev_do_close directly instead of calling
+-			// hci_dev_close to ensure the exclusive access will
+-			// be released and the controller brought back down.
+-			//
+-			// The checking of HCI_AUTO_OFF is not needed in this
+-			// case since it will have been cleared already when
+-			// opening the user channel.
+-
++			/* When releasing a user channel exclusive access,
++			 * call hci_dev_do_close directly instead of calling
++			 * hci_dev_close to ensure the exclusive access will
++			 * be released and the controller brought back down.
++			 *
++			 * The checking of HCI_AUTO_OFF is not needed in this
++			 * case since it will have been cleared already when
++			 * opening the user channel.
++			 */
+ 			hci_dev_do_close(hdev);
+ 			hci_dev_clear_flag(hdev, HCI_USER_CHANNEL);
+ 			mgmt_index_added(hdev);
+@@ -885,10 +884,9 @@
+ 	sock_orphan(sk);
+ 	release_sock(sk);
+ 	sock_put(sk);
+-    */
+ 	return 0;
+ }
+-/*
++
+ static int hci_sock_blacklist_add(struct hci_dev *hdev, void __user *arg)
+ {
+ 	bdaddr_t bdaddr;
+@@ -923,7 +921,7 @@
+ 	return err;
+ }
+ 
+-// Ioctls that require bound socket
++/* Ioctls that require bound socket */
+ static int hci_sock_bound_ioctl(struct sock *sk, unsigned int cmd,
+ 				unsigned long arg)
+ {
+@@ -966,17 +964,15 @@
+ 
+ 	return -ENOIOCTLCMD;
+ }
+-*/
++
+ static int hci_sock_ioctl(struct socket *sock, unsigned int cmd,
+ 			  unsigned long arg)
+ {
+-#if 0
+ 	void __user *argp = (void __user *)arg;
+ 	struct sock *sk = sock->sk;
+ 	int err;
+ 
+ 	BT_DBG("cmd %x arg %lx", cmd, arg);
+-	*/
+ 
+ 	/* Make sure the cmd is valid before doing anything */
+ 	switch (cmd) {
+@@ -1013,12 +1009,12 @@
+ 		goto done;
+ 	}
+ 
+-	// When calling an ioctl on an unbound raw socket, then ensure
+-	// that the monitor gets informed. Ensure that the resulting event
+-	// is only send once by checking if the cookie exists or not. The
+-	// socket cookie will be only ever generated once for the lifetime
+-	// of a given socket.
+-
++	/* When calling an ioctl on an unbound raw socket, then ensure
++	 * that the monitor gets informed. Ensure that the resulting event
++	 * is only send once by checking if the cookie exists or not. The
++	 * socket cookie will be only ever generated once for the lifetime
++	 * of a given socket.
++	 */
+ 	if (hci_sock_gen_cookie(sk)) {
+ 		struct sk_buff *skb;
+ 
+@@ -1032,7 +1028,7 @@
+ 		if (sk_capable(sk, CAP_NET_ADMIN))
+ 			hci_sock_set_flag(sk, HCI_SOCK_TRUSTED);
+ 
+-		// Send event to monitor
++		/* Send event to monitor */
+ 		skb = create_monitor_ctrl_open(sk);
+ 		if (skb) {
+ 			hci_send_to_channel(HCI_CHANNEL_MONITOR, skb,
+@@ -1096,14 +1092,11 @@
+ done:
+ 	release_sock(sk);
+ 	return err;
+-#endif
+-	return 0;
+ }
+ 
+ static int hci_sock_bind(struct socket *sock, struct sockaddr *addr,
+ 			 int addr_len)
+ {
+-    /*
+ 	struct sockaddr_hci haddr;
+ 	struct sock *sk = sock->sk;
+ 	struct hci_dev *hdev = NULL;
+@@ -1124,10 +1117,10 @@
+ 
+ 	lock_sock(sk);
+ 
+-	// Allow detaching from dead device and attaching to alive device, if
+-	// the caller wants to re-bind (instead of close) this socket in
+-	// response to hci_sock_dev_event(HCI_DEV_UNREG) notification.
+-
++	/* Allow detaching from dead device and attaching to alive device, if
++	 * the caller wants to re-bind (instead of close) this socket in
++	 * response to hci_sock_dev_event(HCI_DEV_UNREG) notification.
++	 */
+ 	hdev = hci_pi(sk)->hdev;
+ 	if (hdev && hci_dev_test_flag(hdev, HCI_UNREGISTER)) {
+ 		hci_pi(sk)->hdev = NULL;
+@@ -1161,12 +1154,12 @@
+ 		hci_pi(sk)->channel = haddr.hci_channel;
+ 
+ 		if (!hci_sock_gen_cookie(sk)) {
+-			// In the case when a cookie has already been assigned,
+-			// then there has been already an ioctl issued against
+-			// an unbound socket and with that triggered an open
+-			// notification. Send a close notification first to
+-			// allow the state transition to bounded.
+-
++			/* In the case when a cookie has already been assigned,
++			 * then there has been already an ioctl issued against
++			 * an unbound socket and with that triggerd an open
++			 * notification. Send a close notification first to
++			 * allow the state transition to bounded.
++			 */
+ 			skb = create_monitor_ctrl_close(sk);
+ 			if (skb) {
+ 				hci_send_to_channel(HCI_CHANNEL_MONITOR, skb,
+@@ -1180,7 +1173,7 @@
+ 
+ 		hci_pi(sk)->hdev = hdev;
+ 
+-		// Send event to monitor
++		/* Send event to monitor */
+ 		skb = create_monitor_ctrl_open(sk);
+ 		if (skb) {
+ 			hci_send_to_channel(HCI_CHANNEL_MONITOR, skb,
+@@ -1232,13 +1225,13 @@
+ 		err = hci_dev_open(hdev->id);
+ 		if (err) {
+ 			if (err == -EALREADY) {
+-				// In case the transport is already up and
+-				// running, clear the error here.
+-
+-				// This can happen when opening a user
+-				// channel and HCI_AUTO_OFF grace period
+-				// is still active.
+-
++				/* In case the transport is already up and
++				 * running, clear the error here.
++				 *
++				 * This can happen when opening a user
++				 * channel and HCI_AUTO_OFF grace period
++				 * is still active.
++				 */
+ 				err = 0;
+ 			} else {
+ 				hci_dev_clear_flag(hdev, HCI_USER_CHANNEL);
+@@ -1251,11 +1244,11 @@
+ 		hci_pi(sk)->channel = haddr.hci_channel;
+ 
+ 		if (!hci_sock_gen_cookie(sk)) {
+-			// In the case when a cookie has already been assigned,
+-			// this socket will transition from a raw socket into
+-			// a user channel socket. For a clean transition, send
+-			// the close notification first.
+-
++			/* In the case when a cookie has already been assigned,
++			 * this socket will transition from a raw socket into
++			 * a user channel socket. For a clean transition, send
++			 * the close notification first.
++			 */
+ 			skb = create_monitor_ctrl_close(sk);
+ 			if (skb) {
+ 				hci_send_to_channel(HCI_CHANNEL_MONITOR, skb,
+@@ -1264,14 +1257,14 @@
+ 			}
+ 		}
+ 
+-		// The user channel is restricted to CAP_NET_ADMIN
+-		// capabilities and with that implicitly trusted.
+-
++		/* The user channel is restricted to CAP_NET_ADMIN
++		 * capabilities and with that implicitly trusted.
++		 */
+ 		hci_sock_set_flag(sk, HCI_SOCK_TRUSTED);
+ 
+ 		hci_pi(sk)->hdev = hdev;
+ 
+-		// Send event to monitor
++		/* Send event to monitor */
+ 		skb = create_monitor_ctrl_open(sk);
+ 		if (skb) {
+ 			hci_send_to_channel(HCI_CHANNEL_MONITOR, skb,
+@@ -1295,9 +1288,9 @@
+ 
+ 		hci_pi(sk)->channel = haddr.hci_channel;
+ 
+-		// The monitor interface is restricted to CAP_NET_RAW
+-		// capabilities and with that implicitly trusted.
+-
++		/* The monitor interface is restricted to CAP_NET_RAW
++		 * capabilities and with that implicitly trusted.
++		 */
+ 		hci_sock_set_flag(sk, HCI_SOCK_TRUSTED);
+ 
+ 		send_monitor_note(sk, "Linux version %s (%s)",
+@@ -1336,34 +1329,34 @@
+ 			goto done;
+ 		}
+ 
+-		// Users with CAP_NET_ADMIN capabilities are allowed
+-		// access to all management commands and events. For
+-		// untrusted users the interface is restricted and
+-		// also only untrusted events are sent.
+-
++		/* Users with CAP_NET_ADMIN capabilities are allowed
++		 * access to all management commands and events. For
++		 * untrusted users the interface is restricted and
++		 * also only untrusted events are sent.
++		 */
+ 		if (capable(CAP_NET_ADMIN))
+ 			hci_sock_set_flag(sk, HCI_SOCK_TRUSTED);
+ 
+ 		hci_pi(sk)->channel = haddr.hci_channel;
+ 
+-		// At the moment the index and unconfigured index events
+-		// are enabled unconditionally. Setting them on each
+-		// socket when binding keeps this functionality. They
+-		// however might be cleared later and then sending of these
+-		// events will be disabled, but that is then intentional.
+-
+-		// This also enables generic events that are safe to be
+-		// received by untrusted users. Example for such events
+-		// are changes to settings, class of device, name etc.
+-
++		/* At the moment the index and unconfigured index events
++		 * are enabled unconditionally. Setting them on each
++		 * socket when binding keeps this functionality. They
++		 * however might be cleared later and then sending of these
++		 * events will be disabled, but that is then intentional.
++		 *
++		 * This also enables generic events that are safe to be
++		 * received by untrusted users. Example for such events
++		 * are changes to settings, class of device, name etc.
++		 */
+ 		if (hci_pi(sk)->channel == HCI_CHANNEL_CONTROL) {
+ 			if (!hci_sock_gen_cookie(sk)) {
+-				// In the case when a cookie has already been
+-				// assigned, this socket will transition from
+-				// a raw socket into a control socket. To
+-				// allow for a clean transition, send the
+-				// close notification first.
+-
++				/* In the case when a cookie has already been
++				 * assigned, this socket will transtion from
++				 * a raw socket into a control socket. To
++				 * allow for a clean transtion, send the
++				 * close notification first.
++				 */
+ 				skb = create_monitor_ctrl_close(sk);
+ 				if (skb) {
+ 					hci_send_to_channel(HCI_CHANNEL_MONITOR, skb,
+@@ -1372,7 +1365,7 @@
+ 				}
+ 			}
+ 
+-			// Send event to monitor
++			/* Send event to monitor */
+ 			skb = create_monitor_ctrl_open(sk);
+ 			if (skb) {
+ 				hci_send_to_channel(HCI_CHANNEL_MONITOR, skb,
+@@ -1395,14 +1388,11 @@
+ done:
+ 	release_sock(sk);
+ 	return err;
+-    */
+-    return 0;
+ }
+ 
+ static int hci_sock_getname(struct socket *sock, struct sockaddr *addr,
+ 			    int peer)
+ {
+-    /*
+ 	struct sockaddr_hci *haddr = (struct sockaddr_hci *)addr;
+ 	struct sock *sk = sock->sk;
+ 	struct hci_dev *hdev;
+@@ -1429,8 +1419,6 @@
+ done:
+ 	release_sock(sk);
+ 	return err;
+-    */
+-    return 0;
+ }
+ 
+ static void hci_sock_cmsg(struct sock *sk, struct msghdr *msg,
+@@ -2029,13 +2017,11 @@
+ 	return err;
+ }
+ 
+-/*
+ static void hci_sock_destruct(struct sock *sk)
+ {
+ 	skb_queue_purge(&sk->sk_receive_queue);
+ 	skb_queue_purge(&sk->sk_write_queue);
+ }
+-*/
+ 
+ static const struct proto_ops hci_sock_ops = {
+ 	.family		= PF_BLUETOOTH,
+@@ -2066,7 +2052,6 @@
+ static int hci_sock_create(struct net *net, struct socket *sock, int protocol,
+ 			   int kern)
+ {
+-    /*
+ 	struct sock *sk;
+ 
+ 	BT_DBG("sock %p", sock);
+@@ -2091,7 +2076,6 @@
+ 	sk->sk_destruct = hci_sock_destruct;
+ 
+ 	bt_sock_link(&hci_sk_list, sk);
+-    */
+ 	return 0;
+ }
+ 

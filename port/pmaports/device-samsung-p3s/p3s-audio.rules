@@ -1,0 +1,3 @@
+# ABOX debug/virtual cards are not for users: keep PulseAudio/PipeWire off them
+SUBSYSTEM=="sound", ATTRS{id}=="aboxdump", ENV{PULSE_IGNORE}="1", ENV{ACP_IGNORE}="1"
+SUBSYSTEM=="sound", ATTRS{id}=="aboxvdma", ENV{PULSE_IGNORE}="1", ENV{ACP_IGNORE}="1"

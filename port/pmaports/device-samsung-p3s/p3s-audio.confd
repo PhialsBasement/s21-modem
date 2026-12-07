@@ -1,0 +1,3 @@
+# Set to "no" to keep the sound card off. The service sets it to "no" by itself
+# when a previous bring-up did not survive 5 minutes (see /var/lib/p3s-audio).
+P3S_AUDIO=yes

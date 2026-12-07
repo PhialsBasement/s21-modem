@@ -1,0 +1,15 @@
+#!/bin/sh
+tinydm-set-session -f -s /usr/share/wayland-sessions/plasma-mobile.desktop
+rc-update -q add tinydm default
+# panel as DRM/KMS, GPU on Panfrost, touch: replaces the text-console mirror
+rc-update -q add p3s-graphics default
+# full GPU clock while touching (simple_ondemand ramps too slowly for UI animations)
+rc-update -q add p3s-touchboost default
+# ALSA state restore writes mixer controls while ABOX may still be suspended (deadlock risk)
+rc-update -q del alsa default 2>/dev/null
+for rule in /usr/lib/udev/rules.d/*alsa-restore*.rules; do
+	[ -e "$rule" ] && : > /etc/udev/rules.d/"$(basename "$rule")"
+done
+# not needed by the session; keep boot from touching the sensor hubs
+rc-update -q del iio-sensor-proxy default 2>/dev/null
+exit 0

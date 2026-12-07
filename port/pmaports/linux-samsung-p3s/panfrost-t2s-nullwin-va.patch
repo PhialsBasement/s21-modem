@@ -1,0 +1,158 @@
+--- a/drivers/gpu/drm/panfrost/panfrost_job.c
++++ b/drivers/gpu/drm/panfrost/panfrost_job.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright 2019 Linaro, Ltd, Rob Herring <robh@kernel.org> */
+ /* Copyright 2019 Collabora ltd. */
++#include <linux/moduleparam.h>
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -22,6 +23,17 @@
+ 
+ #define JOB_TIMEOUT_MS 500
+ 
++/* t2s: job timeout in ms. Heavy D3D12 compute (Cyberpunk) can exceed 500 ms on
++ * the G78; a change applies at the next queue reset or module load. */
++static unsigned int job_timeout_ms = JOB_TIMEOUT_MS;
++module_param(job_timeout_ms, uint, 0644);
++MODULE_PARM_DESC(job_timeout_ms, "GPU job timeout in ms (default 500)");
++
++static unsigned long panfrost_job_timeout(void)
++{
++	return msecs_to_jiffies(clamp(job_timeout_ms, 100U, 60000U));
++}
++
+ #define job_write(dev, reg, data) writel(data, dev->iomem + (reg))
+ #define job_read(dev, reg) readl(dev->iomem + (reg))
+ 
+@@ -429,7 +441,7 @@
+ 	WARN_ON(old_status != PANFROST_QUEUE_STATUS_STOPPED);
+ 
+ 	/* Restore the original timeout before starting the scheduler. */
+-	queue->sched.timeout = msecs_to_jiffies(JOB_TIMEOUT_MS);
++	queue->sched.timeout = panfrost_job_timeout();
+ 	drm_sched_resubmit_jobs(&queue->sched);
+ 	drm_sched_start(&queue->sched, true);
+ 	old_status = atomic_xchg(&queue->status,
+@@ -640,7 +652,7 @@
+ 
+ 		ret = drm_sched_init(&js->queue[j].sched,
+ 				     &panfrost_sched_ops,
+-				     1, 0, msecs_to_jiffies(JOB_TIMEOUT_MS),
++				     1, 0, panfrost_job_timeout(),
+ 				     "pan_js");
+ 		if (ret) {
+ 			dev_err(pfdev->dev, "Failed to create scheduler: %d.", ret);
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+@@ -7,6 +7,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/moduleparam.h>
+ #include <linux/io-pgtable.h>
+ #include <linux/iommu.h>
+ #include <linux/platform_device.h>
+@@ -352,6 +353,46 @@
+ 	.tlb_flush_leaf = mmu_tlb_flush_leaf,
+ };
+ 
++/*
++ * t2s: D3D12 root descriptors are raw GPU addresses without bounds checks, and games bind null
++ * (address 0) ones. Desktop GPUs drop such accesses; here an unhandled translation fault stalls
++ * the job until the scheduler timeout resets the GPU (Cyberpunk 2077: WRITE faults at VA 0x0 and
++ * 0x100 from compute, one reset every 0.6-5 s). drm_mm never hands out [0, 32M), so map one
++ * zeroed scratch page per context over the first null_window_kb of it: such accesses then read
++ * whatever the context wrote there before (zeros at first) and writes are dropped into it.
++ */
++static unsigned int va_gb = 8;
++module_param(va_gb, uint, 0444);
++MODULE_PARM_DESC(va_gb, "GPU VA space per process in GiB, 4-256, clamped to the MMU (default 8)");
++
++static unsigned int null_window_kb = 32768;
++module_param(null_window_kb, uint, 0444);
++MODULE_PARM_DESC(null_window_kb, "Map a scratch page over GPU VA [0, N KiB), max 32768 (default 32768, 0 = off)");
++
++static void panfrost_mmu_map_null_window(struct panfrost_mmu *mmu)
++{
++	struct panfrost_device *pfdev = mmu->pfdev;
++	struct io_pgtable_ops *ops = mmu->pgtbl_ops;
++	u64 size = (u64)min(null_window_kb, 32768U) * SZ_1K, iova;
++
++	size &= ~(u64)(SZ_4K - 1);
++	if (!size)
++		return;
++	mmu->null_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	if (!mmu->null_page)
++		return;
++	mmu->null_dma = dma_map_page(pfdev->dev, mmu->null_page, 0, PAGE_SIZE,
++				     DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(pfdev->dev, mmu->null_dma)) {
++		__free_page(mmu->null_page);
++		mmu->null_page = NULL;
++		return;
++	}
++	for (iova = 0; iova < size; iova += SZ_4K)
++		ops->map(ops, iova, mmu->null_dma, SZ_4K,
++			 IOMMU_READ | IOMMU_WRITE | IOMMU_NOEXEC);
++}
++
+ static void panfrost_mmu_release_ctx(struct kref *kref)
+ {
+ 	struct panfrost_mmu *mmu = container_of(kref, struct panfrost_mmu,
+@@ -372,6 +413,10 @@
+ 	spin_unlock(&pfdev->as_lock);
+ 
+ 	free_io_pgtable_ops(mmu->pgtbl_ops);
++	if (mmu->null_page) {
++		dma_unmap_page(pfdev->dev, mmu->null_dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
++		__free_page(mmu->null_page);
++	}
+ 	drm_mm_takedown(&mmu->mm);
+ 	kfree(mmu);
+ }
+@@ -425,8 +470,21 @@
+ 	mmu->pfdev = pfdev;
+ 	spin_lock_init(&mmu->mm_lock);
+ 
+-	/* 4G enough for now. can be 48-bit */
+-	drm_mm_init(&mmu->mm, SZ_32M >> PAGE_SHIFT, (SZ_4G - SZ_32M) >> PAGE_SHIFT);
++	/*
++	 * t2s: 8G by default (upstream 4G), va_gb sets it (Cyberpunk 2077 on D3D12 runs out of the
++	 * 4G at ~3.1 GB of buffers: CREATE_BO -ENOSPC). Buffers are placed bottom-up, so only a
++	 * process that outgrows 4G gets addresses above it. Clamped to the MMU input size.
++	 */
++	{
++		unsigned int ias = FIELD_GET(0xff, pfdev->features.mmu_features);
++		u64 va_end = (u64)clamp(va_gb, 4U, 256U) << 30;
++
++		if (ias >= 32 && ias < 64)
++			va_end = min_t(u64, va_end, 1ULL << ias);
++		else
++			va_end = SZ_4G;
++		drm_mm_init(&mmu->mm, SZ_32M >> PAGE_SHIFT, (va_end - SZ_32M) >> PAGE_SHIFT);
++	}
+ 	mmu->mm.color_adjust = panfrost_drm_mm_color_adjust;
+ 
+ 	INIT_LIST_HEAD(&mmu->list);
+@@ -448,6 +506,7 @@
+ 		return ERR_PTR(-EINVAL);
+ 	}
+ 
++	panfrost_mmu_map_null_window(mmu);
+ 	kref_init(&mmu->refcount);
+ 
+ 	return mmu;
+--- a/drivers/gpu/drm/panfrost/panfrost_device.h
++++ b/drivers/gpu/drm/panfrost/panfrost_device.h
+@@ -129,6 +129,9 @@
+ 	int as;
+ 	atomic_t as_count;
+ 	struct list_head list;
++	/* t2s: scratch page mapped over [0, null_window) (see null_window_kb) */
++	struct page *null_page;
++	dma_addr_t null_dma;
+ };
+ 
+ struct panfrost_file_priv {

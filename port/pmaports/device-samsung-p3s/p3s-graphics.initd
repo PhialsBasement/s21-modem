@@ -1,0 +1,57 @@
+#!/sbin/openrc-run
+# Hardware for the graphical UI: panel as DRM/KMS (t2s_drm), Mali-G78 on Panfrost, touchscreen.
+
+description="S21 Ultra display (t2s_drm), GPU (Panfrost) and touch for the UI"
+
+LIBEXEC=/usr/libexec/s21
+FIRMWARE_TIMEOUT_S=1      # slsi_ts asks for optional firmware; don't stall boot on it
+DQE_MATRIX=/sys/class/dqe/dqe/gamma_matrix
+T2S_PARAMS=/sys/module/t2s_drm/parameters
+# decon scans client buffers as RGBA (R at byte 0) but XRGB8888 has B there: swap R/B in the DQE
+# colour matrix instead of per pixel on the CPU (written as 65536, reads back as 2048)
+DQE_SWAP_RB="1,0,0,65536,0,0,65536,0,0,65536,0,0,0,0,0,0,0"
+DQE_SWAP_RB_READBACK="1,0,0,2048,0,0,2048,0,0,2048,0,"
+
+# Zero copy (S21+ t2s_drm): the decon reads the compositor's buffer directly, no CPU copy per frame.
+# Only enabled when the R/B-swapping matrix took, so colours are right on both paths.
+zero_copy_on() {
+	[ -w "$DQE_MATRIX" ] && [ -w "$T2S_PARAMS/zero_copy" ] || return 0
+	echo "$DQE_SWAP_RB" > "$DQE_MATRIX" 2>/dev/null
+	case "$(cat "$DQE_MATRIX")" in
+	"$DQE_SWAP_RB_READBACK"*)
+		echo 0 > "$T2S_PARAMS/swap_rb"
+		echo 1 > "$T2S_PARAMS/zero_copy" ;;
+	*)
+		ewarn "DQE matrix not accepted; zero copy stays off" ;;
+	esac
+}
+
+depend() {
+	need dev localmount
+	after modules p3s-display
+	before tinydm display-manager
+}
+
+start() {
+	ebegin "Panel as DRM/KMS (t2s_drm)"
+	# t2s_drm must be the decon framebuffer's only user: stop the text-console mirror
+	service_started p3s-display && rc-service p3s-display stop >/dev/null 2>&1
+	modprobe t2s_drm
+	eend $? || return 1
+	zero_copy_on
+
+	ebegin "GPU to Panfrost"
+	python3 -I $LIBEXEC/t2s-mesa-g78.py --quiet || ewarn "Mesa G78 entry not added"
+	sh $LIBEXEC/gpu-handoff.sh >/dev/null
+	eend $? "Panfrost did not bind; GPU stays on kbase (software rendering)"
+
+	ebegin "Touchscreen"
+	echo $FIRMWARE_TIMEOUT_S > /sys/class/firmware/timeout
+	modprobe slsi_ts
+	eend $?
+	return 0
+}
+
+stop() {
+	return 0
+}

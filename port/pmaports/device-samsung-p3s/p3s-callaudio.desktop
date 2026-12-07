@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Call audio routing
+Comment=Routes call audio and the ringtone by call state (earpiece / speakers)
+Exec=/usr/bin/p3s-callaudio
+NoDisplay=true
+X-KDE-autostart-phase=1

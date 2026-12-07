@@ -1,0 +1,155 @@
+# Reference: <https://postmarketos.org/devicepkg>
+# Maintainer: Anders <alchemistmedude@gmail.com>
+pkgname=device-samsung-p3s
+pkgver=1
+pkgrel=32
+pkgdesc="Samsung Galaxy S21 Ultra"
+url="https://postmarketos.org"
+arch="aarch64"
+license="MIT"
+depends="
+	android-tools-mkbootimg
+	linux-samsung-p3s
+	postmarketos-base
+	postmarketos-base-downstream
+	pulseaudio-utils
+	py3-gobject3
+	python3
+	reboot-mode
+	!callaudiod
+"
+makedepends="devicepkg-dev linux-headers"
+source="
+	deviceinfo
+	modules-initfs
+	exynos2100-p3s.dtb
+	modprobe-blacklist.conf
+	p3s-init.sh
+	samsung-p3s.files
+	p3s-fbmirror.c
+	p3s-console-size.c
+	p3s-display.initd
+	p3s-display.confd
+	modules-load.conf
+	networkmanager.conf
+	p3s-graphics.initd
+	p3s-gpu-handoff.sh
+	p3s-mesa-g78.py
+	p3s-touchboost.py
+	p3s-touchboost.initd
+	p3s-audio.sh
+	p3s-audio.initd
+	p3s-audio.confd
+	p3s-audio.rules
+	ucm-Unbound-Prince.conf
+	ucm-p3s-HiFi.conf
+	p3s-pulse.pa
+	p3s-pulse-daemon.conf
+	p3s-callaudio.py
+	p3s-callaudio.desktop
+	p3s-panic.conf
+	org.mobian_project.CallAudio.service
+"
+install="$pkgname.post-install $pkgname.post-upgrade"
+triggers="$pkgname.trigger=/usr/lib"
+options="!archcheck !check"
+subpackages="$pkgname-nonfree-firmware:nonfree_firmware"
+
+build() {
+	devicepkg_build $startdir $pkgname
+	${CC:-gcc} $CFLAGS -O2 -Wall -o "$srcdir"/p3s-fbmirror "$srcdir"/p3s-fbmirror.c $LDFLAGS
+	${CC:-gcc} $CFLAGS -O2 -Wall -o "$srcdir"/p3s-console-size "$srcdir"/p3s-console-size.c $LDFLAGS
+}
+
+package() {
+	devicepkg_package $startdir $pkgname
+	install -Dm644 "$srcdir"/exynos2100-p3s.dtb \
+		"$pkgdir"/boot/dtbs/exynos2100-p3s.dtb
+	install -Dm644 "$srcdir"/modprobe-blacklist.conf \
+		"$pkgdir"/etc/modprobe.d/samsung-p3s-blacklist.conf
+	install -Dm755 "$srcdir"/p3s-init.sh \
+		"$pkgdir"/usr/libexec/p3s-init.sh
+	install -Dm644 "$srcdir"/samsung-p3s.files \
+		"$pkgdir"/usr/share/mkinitfs/files/50-samsung-p3s.files
+	install -Dm755 "$srcdir"/p3s-fbmirror \
+		"$pkgdir"/usr/libexec/p3s-fbmirror
+	install -Dm755 "$srcdir"/p3s-console-size \
+		"$pkgdir"/usr/bin/p3s-console-size
+	install -Dm755 "$srcdir"/p3s-display.initd \
+		"$pkgdir"/etc/init.d/p3s-display
+	install -Dm644 "$srcdir"/modules-load.conf \
+		"$pkgdir"/etc/modules-load.d/samsung-p3s.conf
+	install -Dm644 "$srcdir"/networkmanager.conf \
+		"$pkgdir"/etc/NetworkManager/conf.d/50-samsung-p3s.conf
+	install -Dm644 "$srcdir"/p3s-display.confd \
+		"$pkgdir"/etc/conf.d/p3s-display
+	_package_graphics
+	_package_audio
+}
+
+# Panel as DRM/KMS (zero copy), Mali-G78 on Panfrost, touch; enabled by the UI package
+_package_graphics() {
+	install -Dm755 "$srcdir"/p3s-graphics.initd "$pkgdir"/etc/init.d/p3s-graphics
+	install -Dm755 "$srcdir"/p3s-gpu-handoff.sh "$pkgdir"/usr/libexec/s21/gpu-handoff.sh
+	install -Dm755 "$srcdir"/p3s-mesa-g78.py "$pkgdir"/usr/libexec/s21/t2s-mesa-g78.py
+	install -Dm755 "$srcdir"/p3s-touchboost.py "$pkgdir"/usr/libexec/s21/p3s-touchboost.py
+	install -Dm755 "$srcdir"/p3s-touchboost.initd "$pkgdir"/etc/init.d/p3s-touchboost
+}
+
+# ABOX DSP + VTS + cs35l41 amps (firmware in firmware-samsung-p3s), UCM and PulseAudio
+_package_audio() {
+	install -Dm755 "$srcdir"/p3s-audio.sh "$pkgdir"/usr/libexec/s21/p3s-audio
+	install -Dm755 "$srcdir"/p3s-audio.initd "$pkgdir"/etc/init.d/p3s-audio
+	install -Dm644 "$srcdir"/p3s-audio.confd "$pkgdir"/etc/conf.d/p3s-audio
+	install -Dm644 "$srcdir"/p3s-audio.rules "$pkgdir"/usr/lib/udev/rules.d/80-p3s-audio.rules
+	install -Dm644 "$srcdir"/ucm-Unbound-Prince.conf \
+		"$pkgdir"/usr/share/alsa/ucm2/conf.d/Unbound-Prince/Unbound-Prince.conf
+	install -Dm644 "$srcdir"/ucm-p3s-HiFi.conf "$pkgdir"/usr/share/alsa/ucm2/Samsung/p3s/HiFi.conf
+	# replaces callaudiod: earpiece/speaker are card profiles here, not sink ports
+	install -Dm755 "$srcdir"/p3s-callaudio.py "$pkgdir"/usr/bin/p3s-callaudio
+	install -Dm644 "$srcdir"/org.mobian_project.CallAudio.service \
+		"$pkgdir"/usr/share/dbus-1/services/org.mobian_project.CallAudio.service
+	# runs from login: it must see a call from its first ring, before the dialer asks for anything
+	install -Dm644 "$srcdir"/p3s-callaudio.desktop "$pkgdir"/etc/xdg/autostart/p3s-callaudio.desktop
+	install -Dm644 "$srcdir"/p3s-panic.conf "$pkgdir"/etc/sysctl.d/50-p3s-panic.conf
+	install -Dm644 "$srcdir"/p3s-pulse.pa "$pkgdir"/etc/pulse/default.pa.d/50-p3s-audio.pa
+	install -Dm644 "$srcdir"/p3s-pulse-daemon.conf "$pkgdir"/etc/pulse/daemon.conf.d/50-p3s-audio.conf
+}
+
+nonfree_firmware() {
+	pkgdesc="Wi-Fi, Bluetooth and audio firmware for Samsung Galaxy S21 Ultra (p3s)"
+	depends="firmware-samsung-p3s"
+	mkdir "$subpkgdir"
+}
+
+sha512sums="
+07f166c9a29fefe740e33e1b1dd8ec57489f4ecb09dcdb77688c4585a8c23b40ef1268a1c75056a4fa80bab9afa4f79e4c892ef40239a68d4606b2fae0c70c77  deviceinfo
+ae928dd6ffec8a51e06df147d6e376b9eedaeb55607eefcd61e6a7c91daf86a1b380adda0dd17bc464fd2d37f052083524d69c9ad30627e6bfc03c56099f862f  modules-initfs
+f4d05de5babc1b1ad20081eea619dc41921e0062d4ac6b0da17e3613abdd0e0436409961a360f30347c0349ea2dd75e5efd8cfb8ecdd1ca6daf0ab3ca41adae9  exynos2100-p3s.dtb
+da85472c44659b68a564e70960928390b60e0e6ab44a49f6878fcf824f17dbfe686f46033fca500d37ed08c2dd644a36b22aa3ac7691bba9b073bc4ffb0650ca  modprobe-blacklist.conf
+a9ff3f1175f86550f9c12811762bb14da903517b9353b4e73b2b03a523837227e4ea6ed6836bfb640fee8a4d03888dcc7db5f36cb0650b2d93eb1cb7dddaf523  p3s-init.sh
+e33c6ee24b426f997aaaa263b3288d0c6eee6510337fd015c52ebdd02a6f92fa403b2b2595fbd40abe3c4d0fd4e945318d0159fda68ccc782febfc7301358db2  samsung-p3s.files
+11709b8c5b4b6fc9668eaeac40316cf6a97581cbfad6aad6780e7d876108074d930bdd274c8780fe1b260f0eb7d8ae54082ac6a93d2adb8ecffd9bf6b26db87c  p3s-fbmirror.c
+118155197cf2598c195829da1505623a5a21c1979b6c8a6cf541e4857988aed2a4d5cf48834bc7e6d22f66e183ff330c708a31479802fded3e121a65db408d52  p3s-console-size.c
+2021bc1b0de7835d4ba72fe7a91f561d4438220a0eed13544957141167128210dcb7a88870fae45307b4d382bfadfa360d94d37ed3fd974ddf88d803e06762e3  p3s-display.initd
+c1a9acb4b0f9fd480557c69d96309ea73c95d094e0c979eceae512ea73cb0cce4c3147488073e38353dfb5b575630765fe79c089da3e0eecb18ff48747d014f0  p3s-display.confd
+8336f9f5e8117d5b29a1ea30f039de9fa045c95330caa6f19861078316a06a154ca73b51bf50d008416429b6c00108776ef1a7c549deda57a340a494f320152b  modules-load.conf
+62ad2390cb9ac226f69ebcb583a8dffd689c3e3dd7135cea21475ae449c6aeabea1c8c0782c9c5cdfd7eaf388963fb932d649a6205599d480abd115682c8a051  networkmanager.conf
+0e06146d21122c262345efe669acf697e9a00305c9b9cbc1759abcc90035f6ec5b9c6619fee06bcefb0f8e60d5d728df446d9893edfa05a823c36269ffcf4021  p3s-graphics.initd
+f26423edb0115320e47e16c8074d2a3bb2639302d9156ab2d7b9820eda1b14aa2e5025368448711e474724f77791a6195ba13a46afece346c7eeff809ccf6570  p3s-gpu-handoff.sh
+25a953b6e3401089e7209517ba103aee75d2759b163fde26231df6a50b14eec994cd8931be7165251f3f3d0124061cd512d5f2dba745c4fd83fa6e48fcc7da80  p3s-mesa-g78.py
+c182edd46d9d19ed7c56fba4fa7e782c8d656aff6d17475c5eff2af0417648fc275100e4f9287a682f671fda14dfcb74c29fc604addf7737075269e337c38f31  p3s-touchboost.py
+d5d5d3de3ecfdffec0e439df90eacddc8d0c926d1fb507ffef45d604fde79acc886dc78d364ac960089b79e4a2009206329f43e7f987b54b7116faf81b1e48d0  p3s-touchboost.initd
+d90de4fe7fa8b396ef12067e72e47c3f94300ae3f663f11f7dece93bc9bd76f004228b7157b40750e588b8cad7890ca66742c76a6c5a4d22a12b07207a03aa7c  p3s-audio.sh
+66e8be3195c7e046152503e7d21800d26a83e3e32826c6418ac1aed5f42f3d10cddf0a8d3102d632ed584fd17671d63bd69a47af5cd14f9f13865d4c315cbb1c  p3s-audio.initd
+ae356415125210f5fb2e4f29ea42bf21f0578441f2e0bc7ef246a7ed250c26c89bf6966608c6156d0d8ced13c11729fd397a5ca24b87ece1bd0e16c605cda3f8  p3s-audio.confd
+5ccc4bbdf662a98c44bd5766f5f3919fa56f35aa74b6dad3460dffc806c9a0c143ec2b470d90d1e3e4db9cc83294b8ded19b568e02f6f46a21f137b529803fd1  p3s-audio.rules
+3706532d6f805e7a850ea4aa01cfe76a7ba54f07b489084a5b883559a77ab2dd1e51136862fa4a533f5d30d3c7065170257c592758250a6be3dba942bd760680  ucm-Unbound-Prince.conf
+da897de882ac019cc63b2a19536ad33687b038b6d0aa06221e6c6b03fb011ae459f470e929deb4f6ea26a5b44ece42e33f6eab9899eeeb2d919ae33ac6f464f2  ucm-p3s-HiFi.conf
+7e9623ef27d0a38e978f2cb627e8886231a81dd08b867875464f8696996085b35e19d8f7f11b8b5bced47c252174a6707d972980725c9ea3b7e65f79f208f647  p3s-pulse.pa
+efbab245687032b95ecfb1aef14650c8c9d93e9668c144b139d90e041e7e9ae2cef7ae6509f581ac772593cded55e32e7c7bcc10eecc3ba7a22945dae3ca34d0  p3s-pulse-daemon.conf
+0bde285d4e10e316228cd66047c054fb4a4f15e6fd5201056dd45d06b5fe506effdc720b9bac2495b1316ab896f8f6a512ee4bd547442695454eae295a13ed0d  p3s-callaudio.py
+9ca5ecb7285444ef28f67108e0134cd60ba45ac1f4c14c4251ce6ce239f143d0286f5a77f329b4d855909f9bdba311452a3d4e3ff33bf75e925aa6e591179c12  p3s-callaudio.desktop
+a8654d9f523e9b573ace72e721f588ab9c58f071aa85f46dcb76e9ab62713214e7b7d2d0cc75e93eff5ffecfbe81215f34d6c7559bbdbba72937fd8a7d71939e  p3s-panic.conf
+3380a6885cc44484fa63aafba67974d52697eba9afa21849f8405747a6f6915ee93d521af11de0b6d8d3820993ae3547adef30f388806b120bd6aef8a04f317b  org.mobian_project.CallAudio.service
+"

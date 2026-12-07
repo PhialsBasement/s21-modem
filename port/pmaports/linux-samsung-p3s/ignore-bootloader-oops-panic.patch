@@ -1,0 +1,18 @@
+p3s: ignore the bootloader's oops=panic
+
+Samsung's bootloader always appends oops=panic, which turns any oops a user
+process triggers in a driver into a whole-phone panic. Keep the configured
+default (CONFIG_PANIC_ON_OOPS, off): the oopsing task is killed instead.
+
+--- a/kernel/panic.c
++++ b/kernel/panic.c
+@@ -756,8 +756,7 @@ static int __init oops_setup(char *s)
+ {
+ 	if (!s)
+ 		return -EINVAL;
+-	if (!strcmp(s, "panic"))
+-		panic_on_oops = 1;
++	/* p3s: oops=panic comes from the bootloader on every boot; ignored */
+ 	return 0;
+ }
+ early_param("oops", oops_setup);

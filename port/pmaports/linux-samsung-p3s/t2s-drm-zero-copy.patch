@@ -1,0 +1,385 @@
+t2s_drm: zero copy for full-screen client buffers (S21+ t2s_drm final)
+
+Import client dma-bufs cached and, with zero_copy=1, scan a full-screen
+framebuffer out directly instead of copying every frame with the CPU.
+From the S21+ port: t2s-drm-import-cached + t2s-drm-zero-copy.
+
+--- a/drivers/video/fbdev/exynos/dpu30/t2s_drm.c	2026-12-04 21:16:40.355946530 +1100
++++ b/drivers/video/fbdev/exynos/dpu30/t2s_drm.c	2026-12-04 21:16:40.356699190 +1100
+@@ -142,6 +142,20 @@
+ module_param(swap_rb, int, 0644);
+ MODULE_PARM_DESC(swap_rb, "Swap red/blue when copying (1 = on, default; 0 = off; -1 = auto from fb info)");
+ 
++/*
++ * Zero copy: a full-screen client framebuffer is mapped once through the
++ * decon's IOMMU and the decon reads it directly (decon_pan_display() with a
++ * copy of the fb_info whose smem_start is that mapping), instead of the CPU
++ * copying every frame into the decon's own buffer. The decon reads it as
++ * RGBA (R at byte 0), XRGB8888 has B there: use with swap_rb=0 and a DQE
++ * gamma_matrix that swaps red and blue, so both paths show correct colours.
++ * The fb shown last stays referenced until the decon has switched to another
++ * buffer, and the decon is pointed back at its own buffer before power-off.
++ */
++static bool zero_copy;
++module_param(zero_copy, bool, 0644);
++MODULE_PARM_DESC(zero_copy, "Scan out full-screen client framebuffers directly, no CPU copy (default: off; needs swap_rb=0 and an R/B-swapping DQE gamma_matrix for correct colours)");
++
+ struct t2s_drm {
+ 	struct drm_device drm; /* first: drm_dev_release() kfree()s it */
+ 	struct drm_simple_display_pipe pipe;
+@@ -180,9 +194,19 @@
+ 	struct mutex src_lock;
+ 	struct list_head srcs;
+ 
++	/* zero copy (see zero_copy) */
++	struct device *zc_dev;		/* device the decon maps buffers for */
++	struct fb_info *zc_info;	/* copy of *info, smem_start = client fb */
++	struct drm_framebuffer *send_fb; /* client fb send_work shows, referenced */
++	dma_addr_t send_dva;
++	struct drm_framebuffer *shown_fb; /* client fb the decon reads, referenced */
++	bool zc_dirty;			/* own buffers stale after zero-copy frames */
++	bool zc_broken;			/* decon_pan_display() refused a client fb */
++
+ 	/* stats */
+ 	unsigned int n, te_locks;
+ 	s64 copy_us, flush_us, send_us, wait_us, px, rects;
++	unsigned int zc_frames;
+ };
+ 
+ /*
+@@ -197,6 +221,10 @@
+ 	void *vaddr;
+ 	struct page **pages;
+ 	unsigned int npages;
++	bool own_pages;		/* pages array built from an imported sg_table */
++	int zstate;		/* zero copy: 0 untried, 1 mapped (zsgt, dva), -1 no */
++	struct sg_table zsgt;
++	dma_addr_t dva;
+ };
+ 
+ static struct platform_device *t2s_pdev;
+@@ -375,7 +403,73 @@
+ }
+ 
+ /* Show buffer @buf: blocks until the decon has switched to it (~13 ms). */
+-static void t2s_send_frame(struct t2s_drm *t, unsigned int buf)
++/*
++ * Zero copy: map @state's fb for the decon (once; the IOMMU makes its pages
++ * one contiguous range) and return the address, or 0 if it must be copied:
++ * not full screen, no page list, or the mapping is not contiguous.
++ */
++static dma_addr_t t2s_zc_addr(struct t2s_drm *t, struct drm_plane_state *state)
++{
++	struct drm_framebuffer *fb = state->fb;
++	struct scatterlist *sg;
++	struct t2s_src *s;
++	dma_addr_t next;
++	size_t need;
++	int i, n;
++
++	if (!t->zc_info || !t->zc_dev || fb->offsets[0] || fb->pitches[0] % 4 ||
++	    fb->pitches[0] < t->width * 4 ||
++	    fb->width != t->width || fb->height != t->height ||
++	    state->src_x || state->src_y || state->crtc_x || state->crtc_y ||
++	    (state->src_w >> 16) != t->width || (state->src_h >> 16) != t->height)
++		return 0;
++
++	mutex_lock(&t->src_lock);
++	s = t2s_src_find(t, fb);
++	mutex_unlock(&t->src_lock);
++	if (!s || s->zstate < 0)
++		return 0;
++	if (s->zstate > 0)
++		return s->dva;
++
++	s->zstate = -1;
++	need = (size_t)fb->pitches[0] * fb->height;
++	if (need > (size_t)s->npages << PAGE_SHIFT)
++		return 0;
++	if (sg_alloc_table_from_pages(&s->zsgt, s->pages, s->npages, 0,
++				      (size_t)s->npages << PAGE_SHIFT, GFP_KERNEL))
++		return 0;
++	n = dma_map_sg(t->zc_dev, s->zsgt.sgl, s->zsgt.orig_nents, DMA_TO_DEVICE);
++	if (!n) {
++		sg_free_table(&s->zsgt);
++		return 0;
++	}
++	s->zsgt.nents = n;
++	next = sg_dma_address(s->zsgt.sgl);
++	for_each_sg(s->zsgt.sgl, sg, n, i) {
++		if (sg_dma_address(sg) != next)
++			break;
++		next += sg_dma_len(sg);
++	}
++	if (i != n || next - sg_dma_address(s->zsgt.sgl) < need) {
++		pr_warn(DRIVER_NAME ": fb %u: decon mapping not contiguous (%d segments), copying it\n",
++			fb->base.id, n);
++		dma_unmap_sg(t->zc_dev, s->zsgt.sgl, s->zsgt.orig_nents, DMA_TO_DEVICE);
++		sg_free_table(&s->zsgt);
++		return 0;
++	}
++	s->dva = sg_dma_address(s->zsgt.sgl);
++	s->zstate = 1;
++	pr_info(DRIVER_NAME ": fb %u: scanned out directly (pitch %u)\n", fb->base.id, fb->pitches[0]);
++	return s->dva;
++}
++
++/*
++ * Show own buffer @buf, or with @zfb the client fb mapped at @dva (zero
++ * copy). Blocks until the decon has switched to it.
++ */
++static void t2s_send_frame(struct t2s_drm *t, unsigned int buf,
++			   struct drm_framebuffer *zfb, dma_addr_t dva)
+ {
+ 	struct fb_var_screeninfo var;
+ 	ktime_t t0 = ktime_get();
+@@ -390,11 +484,23 @@
+ 	lock_fb_info(t->info);
+ 	var = t->info->var;
+ 	var.xoffset = 0;
+-	var.yoffset = buf * t->height;
+-	ret = fb_pan_display(t->info, &var);
++	if (zfb) {
++		var.yoffset = 0;
++		var.xres_virtual = zfb->pitches[0] / 4;
++		var.yres_virtual = zfb->height;
++		t->zc_info->fix.smem_start = dva;
++		ret = decon_pan_display(&var, t->zc_info);
++		t->zc_frames++;
++	} else {
++		var.yoffset = buf * t->height;
++		ret = fb_pan_display(t->info, &var);
++	}
+ 	unlock_fb_info(t->info);
+-	if (ret)
+-		DRM_DEV_ERROR_RATELIMITED(t->drm.dev, "pan_display: %d\n", ret);
++	if (ret) {
++		DRM_DEV_ERROR_RATELIMITED(t->drm.dev, "pan_display%s: %d\n", zfb ? " (zero copy)" : "", ret);
++		if (zfb)
++			t->zc_broken = true;
++	}
+ 
+ 	t->last_frame = ktime_get();
+ 	t->send_us += ktime_us_delta(t->last_frame, t0);
+@@ -417,11 +523,11 @@
+ 	}
+ 
+ 	if (stats && ++t->n >= stats) {
+-		pr_info(DRIVER_NAME ": %u frames: copy %lld us (%lld kpx, %lld.%02lld rects), wait %lld us, send %lld us avg, %u TE locks\n",
+-			t->n, t->copy_us / t->n, t->px / t->n / 1000,
++		pr_info(DRIVER_NAME ": %u frames (%u zero copy): copy %lld us (%lld kpx, %lld.%02lld rects), wait %lld us, send %lld us avg, %u TE locks\n",
++			t->n, t->zc_frames, t->copy_us / t->n, t->px / t->n / 1000,
+ 			t->rects / t->n, t->rects * 100 / t->n % 100,
+ 			t->wait_us / t->n, t->send_us / t->n, t->te_locks);
+-		t->n = t->te_locks = 0;
++		t->n = t->te_locks = t->zc_frames = 0;
+ 		t->copy_us = t->flush_us = t->send_us = t->wait_us = t->px = t->rects = 0;
+ 	}
+ }
+@@ -452,11 +558,33 @@
+ 	drm_crtc_vblank_put(crtc);
+ }
+ 
++/*
++ * The decon has switched to @fb (a referenced client fb, or NULL for its own
++ * buffers): the fb it read before is free now. If the switch failed (zc_broken
++ * set by this frame), it still reads the old one: keep that instead.
++ */
++static void t2s_shown(struct t2s_drm *t, struct drm_framebuffer *fb, bool ok)
++{
++	struct drm_framebuffer *old = t->shown_fb;
++
++	if (!ok) {
++		old = fb;
++	} else {
++		t->shown_fb = fb;
++	}
++	if (old)
++		drm_framebuffer_put(old);
++}
++
+ static void t2s_send_work(struct work_struct *work)
+ {
+ 	struct t2s_drm *t = container_of(work, struct t2s_drm, send_work);
++	struct drm_framebuffer *zfb = t->send_fb;
++	bool broken = t->zc_broken;
+ 
+-	t2s_send_frame(t, t->send_buf);
++	t->send_fb = NULL;
++	t2s_send_frame(t, t->send_buf, zfb, t->send_dva);
++	t2s_shown(t, zfb, !(zfb && !broken && t->zc_broken));
+ 	t2s_complete_flip(t);
+ }
+ 
+@@ -661,7 +789,9 @@
+ 	t->back = 0;
+ 	if (plane_state->fb)
+ 		t2s_copy_rect(t, plane_state->fb, &all, t->back);
+-	t2s_send_frame(t, t->back);
++	t2s_send_frame(t, t->back, NULL, 0);
++	t2s_shown(t, NULL, true);
++	t->zc_dirty = false;
+ 	/* the other buffer is stale everywhere */
+ 	t->prev_damage.n = 1;
+ 	t->prev_damage.r[0] = all;
+@@ -678,6 +808,19 @@
+ 	struct t2s_drm *t = to_t2s(pipe->crtc.dev);
+ 
+ 	flush_work(&t->send_work);
++	if (t->shown_fb) {
++		/*
++		 * Point the decon back at its own memory before powering down: it
++		 * must never be left (or woken up) reading a client fb we let go.
++		 */
++		struct drm_rect all = { 0, 0, t->width, t->height };
++
++		t2s_copy_rect(t, t->shown_fb, &all, t->back);
++		t2s_send_frame(t, t->back, NULL, 0);
++		t2s_shown(t, NULL, true);
++		t->back = t->nbufs - 1 - t->back;
++		t->zc_dirty = true;
++	}
+ 	t->on = false;
+ 	t2s_blank(t, FB_BLANK_POWERDOWN);
+ 
+@@ -771,12 +914,42 @@
+ 	struct drm_crtc *crtc = &pipe->crtc;
+ 	struct t2s_damage cur;
+ 	bool queued = false, sent = false;
++	dma_addr_t dva = 0;
+ 	unsigned int i;
+ 
+-	if (t->on && state->fb && t2s_get_damage(t, old_state, state, &cur)) {
++	if (t->on && state->fb && zero_copy && !t->zc_broken)
++		dva = t2s_zc_addr(t, state);
++
++	if (dva) {
++		/* zero copy: the decon reads the client fb, held until replaced */
++		flush_work(&t->send_work);
++		drm_framebuffer_get(state->fb);
++		t->zc_dirty = true;
++		if (t->nbufs > 1) {
++			t->send_fb = state->fb;
++			t->send_dva = dva;
++			queued = true;
++		} else {
++			bool broken = t->zc_broken;
++
++			t2s_send_frame(t, 0, state->fb, dva);
++			t2s_shown(t, state->fb, !(!broken && t->zc_broken));
++			sent = true;
++		}
++	} else if (t->on && state->fb && t2s_get_damage(t, old_state, state, &cur)) {
+ 		/* the previous frame must be on screen before its buffer is reused */
+ 		flush_work(&t->send_work);
+ 
++		if (t->zc_dirty) {
++			/* back from zero copy: both own buffers are stale everywhere */
++			cur.n = 1;
++			cur.r[0].x1 = cur.r[0].y1 = 0;
++			cur.r[0].x2 = t->width;
++			cur.r[0].y2 = t->height;
++			t->prev_damage = cur;
++			t->zc_dirty = false;
++		}
++
+ 		if (t->nbufs > 1) {
+ 			/*
+ 			 * The back buffer last got the frame before the previous
+@@ -798,7 +971,8 @@
+ 			for (i = 0; i < cur.n; i++)
+ 				t2s_copy_rect(t, state->fb, &cur.r[i], 0);
+ 			t->rects += cur.n;
+-			t2s_send_frame(t, 0);
++			t2s_send_frame(t, 0, NULL, 0);
++			t2s_shown(t, NULL, true);
+ 			sent = true;
+ 		}
+ 	}
+@@ -889,7 +1063,13 @@
+ 		list_del(&s->node);
+ 	mutex_unlock(&t->src_lock);
+ 	if (s) {
++		if (s->zstate > 0) {
++			dma_unmap_sg(t->zc_dev, s->zsgt.sgl, s->zsgt.orig_nents, DMA_TO_DEVICE);
++			sg_free_table(&s->zsgt);
++		}
+ 		vunmap(s->vaddr);
++		if (s->own_pages)
++			kvfree(s->pages);
+ 		kfree(s);
+ 	}
+ 	if (fb->obj[0])
+@@ -921,21 +1101,47 @@
+ 		return fb;
+ 	fb->funcs = &t2s_fb_funcs;
+ 
+-	/* cached read mapping (not for imported buffers: no page array) */
++	/*
++	 * Cached read mapping. Own buffers use the shmem page array; imported
++	 * buffers (e.g. gamescope's Vulkan scanout images) get a page array built
++	 * from the attachment's sg_table, since their write-combined vmap is ~10x
++	 * slower to read.
++	 */
+ 	shmem = to_drm_gem_shmem_obj(fb->obj[0]);
+-	if (cached && shmem->pages && !fb->obj[0]->import_attach) {
++	if (cached && (shmem->pages || (fb->obj[0]->import_attach && shmem->sgt))) {
+ 		struct t2s_src *s = kzalloc(sizeof(*s), GFP_KERNEL);
+ 
+ 		if (s) {
+ 			s->fb = fb;
+-			s->pages = shmem->pages;
+ 			s->npages = fb->obj[0]->size >> PAGE_SHIFT;
+-			s->vaddr = vmap(s->pages, s->npages, VM_MAP, PAGE_KERNEL);
++			if (shmem->pages && !fb->obj[0]->import_attach) {
++				s->pages = shmem->pages;
++			} else {
++				struct sg_page_iter piter;
++				unsigned int n = 0;
++
++				s->pages = kvmalloc_array(s->npages, sizeof(*s->pages), GFP_KERNEL);
++				if (s->pages) {
++					s->own_pages = true;
++					for_each_sg_page(shmem->sgt->sgl, &piter, shmem->sgt->nents, 0) {
++						if (n == s->npages)
++							break;
++						s->pages[n++] = sg_page_iter_page(&piter);
++					}
++					if (n != s->npages) {
++						kvfree(s->pages);
++						s->pages = NULL;
++					}
++				}
++			}
++			s->vaddr = s->pages ? vmap(s->pages, s->npages, VM_MAP, PAGE_KERNEL) : NULL;
+ 			if (s->vaddr) {
+ 				mutex_lock(&t->src_lock);
+ 				list_add(&s->node, &t->srcs);
+ 				mutex_unlock(&t->src_lock);
+ 			} else {
++				if (s->own_pages)
++					kvfree(s->pages);
+ 				kfree(s);
+ 			}
+ 		}
+@@ -964,6 +1170,7 @@
+ 	struct t2s_drm *t = to_t2s(drm);
+ 
+ 	hrtimer_cancel(&t->vbl_timer);
++	kfree(t->zc_info);
+ 	drm_mode_config_cleanup(drm);
+ 	drm_dev_fini(drm);
+ 	if (t->vaddr && t->vaddr != t->uc_vaddr)
+@@ -1043,6 +1250,12 @@
+ 
+ 	t->dbuf = win->dma_buf_data[0].dma_buf;
+ 	get_dma_buf(t->dbuf);
++
++	/* zero copy: buffers are mapped for the device the decon fb is mapped for */
++	if (win->dma_buf_data[0].attachment) {
++		t->zc_dev = win->dma_buf_data[0].attachment->dev;
++		t->zc_info = kmemdup(t->info, sizeof(*t->info), GFP_KERNEL);
++	}
+ 	vaddr = dma_buf_vmap(t->dbuf);
+ 	if (IS_ERR_OR_NULL(vaddr)) {
+ 		dma_buf_put(t->dbuf);

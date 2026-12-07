@@ -1,0 +1,11 @@
+#!/bin/sh
+rc-update -q add p3s-display default
+# ABOX DSP + VTS + amps; set P3S_AUDIO=no in /etc/conf.d/p3s-audio to disable
+rc-update -q add p3s-audio default
+# hci_sock is restored in the kernel (bt-restore-hci-sock.patch): bluetoothd is safe
+rc-update -q add bluetooth default 2>/dev/null
+# usb-signaller (postmarketos-usb-moded) breaks this phone's RNDIS gadget
+rc-update -q del usb-signaller default 2>/dev/null
+# Mesa has no Mali-G78 entry yet (idempotent, also run by the trigger)
+python3 -I /usr/libexec/s21/t2s-mesa-g78.py --quiet || true
+exit 0

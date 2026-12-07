@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+# GPU touch boost: full Mali clock while the touchscreen is in use (see p3s-touchboost.py).
+
+description="Raise the GPU clock floor while the touchscreen is in use"
+
+command=/usr/bin/python3
+command_args="-I /usr/libexec/s21/p3s-touchboost.py"
+supervisor=supervise-daemon
+respawn_delay=2
+respawn_max=5
+
+depend() {
+	need p3s-graphics
+}

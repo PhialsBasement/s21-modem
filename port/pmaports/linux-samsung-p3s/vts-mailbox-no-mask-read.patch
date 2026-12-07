@@ -1,0 +1,21 @@
+--- a/sound/soc/samsung/vts/mailbox.c
++++ b/sound/soc/samsung/vts/mailbox.c	2026-11-13 22:39:05.029235443 +0100
+@@ -234,7 +234,9 @@
+ 	result = vts_irq_alloc_domain_generic_chips(data->irq_domain,
+ 		MAILBOX_INT1_OFFSET + MAILBOX_INT1_SIZE,
+ 		1, "mailbox_irq_chip",
+-		handle_level_irq, 0, 0, IRQ_GC_INIT_MASK_CACHE);
++		handle_level_irq, 0, 0, 0);
++	/* t2s: don't read INTMR when an IRQ gets mapped: the mailbox sits in
++	 * pd-vts, which may be off then (SError). Start with all masked. */
+ 	if (result < 0) {
+ 		dev_err(dev, "Failed to allocation generic irq chips\n");
+ 		return result;
+@@ -242,6 +244,7 @@
+ 
+ 	gc = vts_irq_get_domain_generic_chip(data->irq_domain, 0);
+ 	gc->reg_base				= data->sfr_base;
++	gc->mask_cache				= ~0U;
+ 	gc->chip_types[0].chip.irq_enable	= mailbox_irq_enable;
+ 	gc->chip_types[0].chip.irq_disable	= mailbox_irq_disable;
+ 	gc->chip_types[0].chip.irq_ack		= vts_irq_gc_ack_set_bit;

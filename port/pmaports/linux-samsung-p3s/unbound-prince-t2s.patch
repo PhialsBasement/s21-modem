@@ -1,0 +1,112 @@
+t2s: unbound_prince: fix deferred-probe use-after-free, retry card
+registration, and limit ABOX DMA periods to what the hardware holds
+
+diff --git a/sound/soc/samsung/unbound_prince.c b/sound/soc/samsung/unbound_prince.c
+index 09c97f0..1c3e1bf 100755
+--- a/sound/soc/samsung/unbound_prince.c
++++ b/sound/soc/samsung/unbound_prince.c
+@@ -59,10 +59,37 @@ struct _drvdata {
+ 
+ static struct _drvdata unbound_drvdata;
+ 
++/* t2s: the ABOX DMA period register (DMA_BUF_OFFSET, bits 15:4) holds at most
++ * 65520 bytes, but abox_rdma/wdma advertise 512 KiB periods. Larger periods
++ * (PulseAudio asks for 1 s) are truncated, the DMA never wraps and runs off its
++ * 1 MiB IOVA window: SysMMU page fault and a hard hang. Constrain them here. */
++static int unbound_dma_startup(struct snd_pcm_substream *substream)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	int ret;
++
++	ret = snd_pcm_hw_constraint_minmax(runtime,
++			SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 64, 65520);
++	if (ret < 0)
++		return ret;
++	ret = snd_pcm_hw_constraint_step(runtime, 0,
++			SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 16);
++	if (ret < 0)
++		return ret;
++	ret = snd_pcm_hw_constraint_minmax(runtime,
++			SNDRV_PCM_HW_PARAM_PERIODS, 2, 255);
++	if (ret < 0)
++		return ret;
++	return snd_pcm_hw_constraint_minmax(runtime,
++			SNDRV_PCM_HW_PARAM_BUFFER_BYTES, 128, 512 * 1024);
++}
++
+ static const struct snd_soc_ops rdma_ops = {
++	.startup = unbound_dma_startup,
+ };
+ 
+ static const struct snd_soc_ops wdma_ops = {
++	.startup = unbound_dma_startup,
+ };
+ 
+ static int unbound_uaif2_init(struct snd_soc_pcm_runtime *rtd)
+@@ -1468,16 +1495,32 @@ static int read_codec(struct device_node *np, struct device *dev,
+ 	return ret;
+ }
+ 
++static void unbound_register_card_work_func(struct work_struct *work);
++static DECLARE_DELAYED_WORK(unbound_register_card_work, unbound_register_card_work_func);
++static int unbound_register_tries;
++
+ static void unbound_register_card_work_func(struct work_struct *work)
+ {
+ 	struct snd_soc_card *card = &unbound_prince;
+ 	int ret;
+ 
+ 	ret = devm_snd_soc_register_card(card->dev, card);
++	/* t2s: components (abox, vts, amps) can still be probing: retry */
++	if (ret == -EPROBE_DEFER && ++unbound_register_tries < 120) {
++		schedule_delayed_work(&unbound_register_card_work, HZ);
++		return;
++	}
+ 	if (ret)
+ 		dev_err(card->dev, "sound card register failed: %d\n", ret);
++	else
++		dev_info(card->dev, "sound card registered (try %d)\n",
++				unbound_register_tries);
+ }
+-DECLARE_WORK(unbound_register_card_work, unbound_register_card_work_func);
++
++/* t2s: probe fills unbound_dai[] with devm allocations; after a deferred
++ * probe those are freed but the pointers stay, so restore the table. */
++static struct snd_soc_dai_link unbound_dai_orig[ARRAY_SIZE(unbound_dai)];
++static bool unbound_dai_saved;
+ 
+ static int unbound_audio_probe(struct platform_device *pdev)
+ {
+@@ -1488,6 +1531,14 @@ static int unbound_audio_probe(struct platform_device *pdev)
+ 	struct snd_soc_dai_link *link;
+ 	int i, ret, nlink = 0;
+ 
++	if (!unbound_dai_saved) {
++		memcpy(unbound_dai_orig, unbound_dai, sizeof(unbound_dai));
++		unbound_dai_saved = true;
++	} else {
++		memcpy(unbound_dai, unbound_dai_orig, sizeof(unbound_dai));
++	}
++	unbound_register_tries = 0;
++
+ 	card->dev = &pdev->dev;
+ 	drvdata->dev = card->dev;
+ 
+@@ -1589,7 +1640,7 @@ static int unbound_audio_probe(struct platform_device *pdev)
+ 	}
+ 	card->num_aux_devs = i;
+ 
+-	schedule_work(&unbound_register_card_work);
++	schedule_delayed_work(&unbound_register_card_work, 0);
+ 
+ 	return ret;
+ }
+@@ -1602,6 +1653,8 @@ static int unbound_audio_remove(struct platform_device *pdev)
+ 	struct snd_soc_dai_link_component *cpu, *platform;
+ 	int i;
+ 
++	cancel_delayed_work_sync(&unbound_register_card_work);
++
+ 	card = platform_get_drvdata(pdev);
+ 	if (!card)
+ 		return 0;

@@ -1,0 +1,18 @@
+#!/sbin/openrc-run
+# Galaxy S21+ audio: create the ABOX/VTS devices and boot the ABOX DSP
+description="Bring up the S21 Ultra (p3s) sound card"
+
+depend() {
+	need localmount
+	after p3s-graphics
+}
+
+start() {
+	if [ "${P3S_AUDIO:-yes}" != "yes" ]; then
+		ewarn "p3s-audio disabled in /etc/conf.d/p3s-audio"
+		return 0
+	fi
+	ebegin "Starting p3s audio bring-up"
+	/usr/libexec/s21/p3s-audio > /dev/null 2>&1 &
+	eend 0
+}

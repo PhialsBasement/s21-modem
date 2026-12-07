@@ -1,0 +1,132 @@
+# Reference: <https://postmarketos.org/vendorkernel>
+# Maintainer: Anders <alchemistmedude@gmail.com>
+pkgname=linux-samsung-p3s
+pkgver=5.4.302
+pkgrel=13
+pkgdesc="Samsung Galaxy S21 Ultra (p3s) downstream kernel"
+arch="aarch64"
+_carch="arm64"
+_flavor="samsung-p3s"
+url="https://github.com/ProtonKernel/Proton"
+license="GPL-2.0-only"
+options="!strip !check !tracedeps pmb:cross-native"
+makedepends="
+	bash bc bison clang devicepkg-dev findutils flex lld llvm openssl-dev perl
+"
+_repository="Proton"
+_commit="a0d73239d600d9ec89e7ac4775d2139d4d61290e"
+_config="config-$_flavor.$arch"
+source="
+	$pkgname-$_commit.tar.gz::https://github.com/ProtonKernel/Proton/archive/$_commit.tar.gz
+	$_config
+	statx-add-mount-id.patch
+	statx-add-mount-root.patch
+	faccessat2.patch
+	t2s-drm-decon.patch
+	t2s-drm-swap-rb.patch
+	t2s-drm-vblank.patch
+	t2s-drm-te-sync.patch
+	t2s-drm-zero-copy.patch
+	panfrost-g78.patch
+	panfrost-g78-dvfs.patch
+	panfrost-g78-dvfs-tmu-fix.patch
+	panfrost-job-timeout-backport.patch
+	drm-sched-async-entity-kill.patch
+	panfrost-mmu-ctx-refcount.patch
+	panfrost-t2s-nullwin-va.patch
+	vts-mailbox-no-mask-read.patch
+	unbound-prince-t2s.patch
+	t2s-audio-dt-enable.patch
+	abox-ctl-deadlock-fix.patch
+	bt-restore-hci-sock.patch
+	cfg80211-reg-null-regdom.patch
+	ignore-bootloader-oops-panic.patch
+"
+builddir="$srcdir/$_repository-$_commit"
+_outdir="out"
+
+prepare() {
+	default_prepare
+	export CCACHE_DISABLE=1
+	sed -i 's|#include <linux/compiler-gcc.h>|/* patched out compiler-gcc.h */|' \
+		include/linux/compiler_types.h || true
+	find drivers/sensorhub drivers/vision drivers/video/fbdev/exynos/panel/ea8082 \
+                drivers/media/platform/exynos/camera \
+		-name Makefile -exec sh -c 'echo "# disabled for pmOS" > "$1"' _ {} \;
+	# (a sec_feat_uses_rbin stub used to be appended to kernel/panic.c here; with
+	# proton_defconfig the real symbol is built, so the stub would be a duplicate)
+	# Proton's Mali Kbuild lists the adaptive power policy as a .c instead of a .o,
+	# so it is never compiled and mali_kbase.ko fails with an undefined symbol
+	sed -i 's|backend/gpu/mali_kbase_pm_adaptive.c|backend/gpu/mali_kbase_pm_adaptive.o|' \
+		drivers/gpu/arm/bv_r38p0/backend/gpu/Kbuild
+	. downstreamkernel_prepare
+
+	# downstreamkernel_prepare evaluates the config with gcc, which silently drops the
+	# clang-only options ProtonPlus is built with (ThinLTO, shadow call stack).
+	# Re-evaluate the original config with the same toolchain build() uses.
+	cp "$srcdir/$_config" "$builddir/$_outdir/.config"
+	make O="$_outdir" ARCH="$_carch" \
+		CC="clang" \
+		HOSTCC="gcc" \
+		LD="ld.lld" \
+		CLANG_TRIPLE="aarch64-linux-gnu-" \
+		CROSS_COMPILE="aarch64-alpine-linux-musl-" \
+		olddefconfig
+	grep -E "^CONFIG_(CC_IS_CLANG|LTO_CLANG|THINLTO|SHADOW_CALL_STACK)=" "$_outdir/.config" || true
+}
+
+build() {
+	export CCACHE_DISABLE=1
+	unset LDFLAGS
+	make O="$_outdir" ARCH="$_carch" \
+		CC="clang" \
+		HOSTCC="gcc" \
+		LD="ld.lld" \
+		CLANG_TRIPLE="aarch64-linux-gnu-" \
+		CROSS_COMPILE="aarch64-alpine-linux-musl-" \
+		KBUILD_BUILD_VERSION="$((pkgrel + 1))-postmarketOS" \
+		Image modules
+}
+
+package() {
+	downstreamkernel_package "$builddir" "$pkgdir" "$_carch" \
+		"$_flavor" "$_outdir"
+
+	# the vendor drivers (clocks, pinctrl, PMIC, USB PHY, UFS...) are modules: ship them
+	make O="$_outdir" ARCH="$_carch" \
+		CC="clang" \
+		HOSTCC="gcc" \
+		LD="ld.lld" \
+		CLANG_TRIPLE="aarch64-linux-gnu-" \
+		CROSS_COMPILE="aarch64-alpine-linux-musl-" \
+		INSTALL_MOD_PATH="$pkgdir" INSTALL_MOD_STRIP=1 \
+		modules_install
+	rm -f "$pkgdir"/lib/modules/*/build "$pkgdir"/lib/modules/*/source
+}
+
+sha512sums="
+454ca749c3e7b6fe8ba09c209c65be573e30f4c4241dffd0f17476a3d6fdb179ebe29c688c2af55cb5729e250253df7f11c43b992d00df91d0d8b309a2897ccc  linux-samsung-p3s-a0d73239d600d9ec89e7ac4775d2139d4d61290e.tar.gz
+3e2223b1727903b2e382d75ec75b54b2fcc85096d1034f32b5eaa4880f41faf2f6f6b170f9dfbfd0e6aa2f094809e1f50f5e60e5899316a052249f9f05643c6f  config-samsung-p3s.aarch64
+ddc47cf5406eee46432f8196992f4d647ccaf920bc0c4e2583a6ed111672acde35f2e1db4a7f4645bd81af27915f259a3e4b68925bb63857480597aa9774251f  statx-add-mount-id.patch
+d761ebebe624d96b85b9f62858e65a59f4d38b1827648ed1dc675d2f3c2bc4396babbbe1d125b494fd6b5f362f020092f114f9115b83239156c770b5e3ef4c8f  statx-add-mount-root.patch
+d6a0c635fe1a3ab68b7b9d5551d2ea8f93e78cbcf789a91ed64e7a34bff69d7629492bb7f48ef6b63be341d9dd128a7b10d16a1d09506c6e30b704fcabd06c07  faccessat2.patch
+2d7ebe1731f19755b8e03b3ab232ac241f223e2fe14bc31c5a67038ee2d0a94051227bab33c80302c092a612aa979d01492ac6cb2ecaa5c7ead90252749504df  t2s-drm-decon.patch
+cf9f9204f7a0cdf98b7cc92c1d6572b64080bedc523464afa871715ac37e08500f58a8a47df3a024f648b31906f4a3ff409adb7e48f907f5de85c2ceb40385eb  t2s-drm-swap-rb.patch
+2024df352ead86b094875c6f6c9ed210072e8acedea225b4249f2e58b9cae4f9f70d2152ffc0959743d440cbc933e2539012ff1814d4100502c5d0b5f06fcd45  t2s-drm-vblank.patch
+3bb92e826e2070c3eebd528b98216b8764a4cfdfc12c4c4f5bf6ae0ca2ca4b1f8395b4888b8ddcc836477c72181ad56fa3f62b3f036ac0063759595ae7adecf8  t2s-drm-te-sync.patch
+b1ab63dfda3af839f10662523c93aa0936f26ace3711612c44f1db3d1a02215ff2cab86e5aa991af6445fb88ee4440ac55278225c12bb54df71bd9f79449bd9b  t2s-drm-zero-copy.patch
+c52671deaaca472926b43860932043ed2fe1714776572963ccbda0f8418d2c1505a49278d29a4278b20d4cf5b6a751bffe3af95e983f4226c5100e1b74450093  panfrost-g78.patch
+6c6c0e63b628021dbf4df7bece02318461d1dc750b72bd217ddd02f0e1bbac95969e364d37e25a653caffeef3503311bf26ad4188a45a23a0ceec9644a2cb6f2  panfrost-g78-dvfs.patch
+65e515aab4036de8a3207d3c375b9356b3e4bb6eaf94e7e3a7a6124280a7f3e3575008b75abac27ea4b8a0fab470435a6d3baf6eca298bbbc31084d47d17ec4c  panfrost-g78-dvfs-tmu-fix.patch
+3803bfc52ddc9d4563555e9d77656880f0bf17f25d884b8072fae9815b64cf91e9bb8ff4b234179b7d5cce3e465ee0aac951e262076e4a84f29f8a1394fd2094  panfrost-job-timeout-backport.patch
+961e61cf91ebf1b17bed253ac869bb321061d817426d6c74efbaa2fa504091ecf6fa4a63924399db795e1f1489775775b7a1210d66dd018bfc78b71fd46c5ed8  drm-sched-async-entity-kill.patch
+e4ca03e0dd3b12d892ee327c0da931fa6a519b19001b367db3edfd2708368245c3b18a48a58d15ff9d7f972736ad732e83a198d9db2790c799559449c95f5f9b  panfrost-mmu-ctx-refcount.patch
+6f4eadd4ed06180934c7e82a97cc4f555b9a43d4ca0663b7de5044fd7cb4be5e1d72a7ee289e1ebd3a4356d6517b8f799fb0d4c0024ecd6ec25dc4807fde05d6  panfrost-t2s-nullwin-va.patch
+b5980d78cebf4fcf22be97470b43380aa848091cd40e996e78185fe765488cb8752f011618ee6b36f976c1764dd4fe8eecc78a7935c4ac66c0ef6aea037e7b2a  vts-mailbox-no-mask-read.patch
+878f8c0cdfed3d0eb1ecb501c5f56977e21049a98a91e0b8c6eb79dd686a0d260efe5e6b858986085eaf395d90b4582c6d9b62fa4e9d835b68a59556986c8e7c  unbound-prince-t2s.patch
+85e9d6f2ebd8d732ebbb6af6034009526bde4b1b1287bb29da3d6c44e82b78207ab013649b62228e1a9c3863f2f24b4687f3864b05249d3e6e6df7bd49d9b47c  t2s-audio-dt-enable.patch
+2798135561190a009c95c1239ef836ff8c7027259ea0cc90398e8661fd863fc7b73f897f5f1b10318ea5f57e04633873e1bf249caf64e057ed98b82dbbe43732  abox-ctl-deadlock-fix.patch
+faa4395c17e1c3d97cf11cc8c7fa0b1823aa5858cdfb30e8e79999786ae1e454d84fe51b907ca8f033f0ad0f2ce5ddd15fb27d0882ed92a7ef098767dc81921d  bt-restore-hci-sock.patch
+4122e62bf8a922013483be11794c8f00af2b231a7faa900da972afbb868d6ec1222ca19a764f915e6e67e791635d841de2596dba352da518a5181281ea0a7fe8  cfg80211-reg-null-regdom.patch
+cdec8581c21a9c5957e8a49e3db93705d9cddb31f45d6ba3627e40ad9e2de1d42396e59c8d0b7424646f36465d4d41a03f6609abbf011d9f8c2f3e6e4e91229f  ignore-bootloader-oops-panic.patch
+"

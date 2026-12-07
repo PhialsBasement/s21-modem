@@ -1,0 +1,27 @@
+--- a/drivers/video/fbdev/exynos/dpu30/t2s_drm.c
++++ b/drivers/video/fbdev/exynos/dpu30/t2s_drm.c
+@@ -84,6 +84,15 @@
+ module_param(double_buffer, bool, 0444);
+ MODULE_PARM_DESC(double_buffer, "Draw into the off-screen half, send in a worker (default: on)");
+ 
++/*
++ * The decon fb reports ARGB (red@16, blue@0), but the DECON window is set up
++ * for ABGR: XRGB8888 frames copied as-is show with red and blue swapped
++ * (orange wallpaper, blue sun). -1 = trust the fb var info.
++ */
++static int swap_rb = 1;
++module_param(swap_rb, int, 0644);
++MODULE_PARM_DESC(swap_rb, "Swap red/blue when copying (1 = on, default; 0 = off; -1 = auto from fb info)");
++
+ struct t2s_drm {
+ 	struct drm_device drm; /* first: drm_dev_release() kfree()s it */
+ 	struct drm_simple_display_pipe pipe;
+@@ -204,7 +213,7 @@
+ 		const u32 *in = src + off + y * fb->pitches[0];
+ 		u32 *out = (u32 *)(t->vaddr + base + y * t->pitch);
+ 
+-		if (!t->swap_rb) {
++		if (!(swap_rb < 0 ? t->swap_rb : swap_rb)) {
+ 			for (x = r->x1; x < r->x2; x++)
+ 				out[x] = in[x] | amask;
+ 		} else {

@@ -1,0 +1,41 @@
+# Plasma Mobile for the Galaxy S21 Ultra (p3s): postmarketos-ui-plasma-mobile without
+# postmarketos-usb-moded (it breaks this phone's USB networking), plus browser and Xwayland.
+pkgname=p3s-ui-plasma
+pkgver=1
+pkgrel=7
+pkgdesc="Plasma Mobile session for the Samsung Galaxy S21 Ultra"
+url="https://postmarketos.org"
+arch="noarch"
+license="MIT"
+depends="
+	device-samsung-p3s>=1-r23
+	dolphin
+	feedbackd
+	firefox
+	kclock
+	koko
+	krecorder
+	kweather
+	mobile-config-firefox
+	plasma-camera
+	plasma-dialer
+	plasma-mobile
+	plasma-mobile-sounds
+	plasma-pa
+	plasma-phonebook
+	postmarketos-base-ui-plasma
+	qmlkonsole
+	s21-modem
+	spacebar
+	tinydm
+	ttyescape
+	udisks2
+	vvmplayer
+	xwayland
+"
+install="$pkgname.post-install $pkgname.post-upgrade"
+options="!check"
+
+package() {
+	mkdir -p "$pkgdir"
+}

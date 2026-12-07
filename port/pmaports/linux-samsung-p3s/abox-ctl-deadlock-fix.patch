@@ -1,0 +1,108 @@
+From: t2s port <noreply@localhost>
+Subject: [PATCH] ASoC: abox: never add controls from runtime resume
+
+abox_runtime_resume() -> abox_enable() -> abox_download_firmware() adds the
+"changable" ext-bin mixer controls (and the void component controls) on the
+first resume. snd_soc_add_component_controls() takes card->controls_rwsem
+for write. If that first resume is triggered from a control put, e.g.
+snd_ctl_elem_write -> abox_if_config_put -> pm_runtime_get_sync, the ctl
+write already holds controls_rwsem for read: self-deadlock (writer in D
+state forever). Queue the control registration on a work item instead.
+
+--- a/sound/soc/samsung/abox/abox.c
++++ b/sound/soc/samsung/abox/abox.c
+@@ -2887,6 +2887,43 @@
+ 	}
+ }
+ 
++static struct abox_data *abox_ext_ctl_data;
++static bool abox_ext_ctl_changeable_pending;
++
++/*
++ * Adds the extra-firmware mixer controls outside of any runtime-PM
++ * callback, so that it never runs under card->controls_rwsem.
++ */
++static void abox_ext_ctl_work_func(struct work_struct *work)
++{
++	struct abox_data *data = READ_ONCE(abox_ext_ctl_data);
++	struct abox_extra_firmware *efw;
++
++	if (!data)
++		return;
++
++	if (!data->cmpnt || !data->cmpnt->card) {
++		abox_warn(data->dev, "%s: no card yet, controls not added\n",
++				__func__);
++		return;
++	}
++
++	if (abox_ext_ctl_changeable_pending) {
++		abox_ext_ctl_changeable_pending = false;
++		list_for_each_entry(efw, &data->firmware_extra, list) {
++			if (efw->changeable)
++				abox_ext_bin_add_controls(data->cmpnt, efw);
++		}
++	}
++
++	list_for_each_entry(efw, &data->firmware_extra, list) {
++		if (efw->kcontrol && efw->firmware)
++			abox_register_void_component(data,
++					efw->firmware->data);
++	}
++}
++static DECLARE_WORK(abox_ext_ctl_work, abox_ext_ctl_work_func);
++
+ static void abox_request_extra_firmware(struct abox_data *data)
+ {
+ 	struct device *dev = data->dev;
+@@ -2899,22 +2936,38 @@
+ 			continue;
+ 
+ 		abox_ext_bin_request(dev, efw);
+-		if (efw->changeable)
+-			abox_ext_bin_add_controls(data->cmpnt, efw);
+ 	}
++
++	/*
++	 * Adding controls takes card->controls_rwsem for write.  This runs
++	 * from abox_runtime_resume(), which can be entered from a control
++	 * put (e.g. abox_if_config_put -> pm_runtime_get_sync) that already
++	 * holds controls_rwsem for read: self-deadlock.  Add them from a
++	 * work item instead.
++	 */
++	abox_ext_ctl_changeable_pending = true;
++	abox_ext_ctl_data = data;
++	schedule_work(&abox_ext_ctl_work);
+ }
+ 
+ static void abox_download_extra_firmware(struct abox_data *data)
+ {
+ 	struct device *dev = data->dev;
+ 	struct abox_extra_firmware *efw;
++	bool kcontrol = false;
+ 
+ 	abox_dbg(dev, "%s\n", __func__);
+ 
+ 	list_for_each_entry(efw, &data->firmware_extra, list) {
+ 		abox_ext_bin_download(data, efw);
+ 		if (efw->kcontrol)
+-			abox_register_void_component(data, efw->firmware->data);
++			kcontrol = true;
++	}
++
++	/* see abox_request_extra_firmware(): never add controls here */
++	if (kcontrol) {
++		abox_ext_ctl_data = data;
++		schedule_work(&abox_ext_ctl_work);
+ 	}
+ }
+ 
+@@ -3993,6 +4046,8 @@
+ 
+ 	abox_info(dev, "%s\n", __func__);
+ 
++	cancel_work_sync(&abox_ext_ctl_work);
++	WRITE_ONCE(abox_ext_ctl_data, NULL);
+ 	abox_remove_pcmc(data);
+ 	abox_proc_remove();
+ 	pm_runtime_disable(dev);

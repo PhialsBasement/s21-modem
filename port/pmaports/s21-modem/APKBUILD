@@ -1,0 +1,23 @@
+# Native modem stack for the Galaxy S21 Ultra (p3s): CP boot, NV server, IPC multiplexer,
+# IMS (calls + SMS) and a ModemManager D-Bus bridge for Plasma Mobile and NetworkManager.
+# Built from this repository's checkout: port/build.sh packs it as s21-modem-src.tar.gz.
+pkgname=s21-modem
+pkgver=0.1.0
+pkgrel=0
+pkgdesc="Native Samsung Exynos modem stack with a ModemManager bridge (S21 Ultra)"
+url="https://github.com/PhialsBasement/s21-modem"
+arch="noarch"
+license="GPL-2.0-or-later"
+depends="python3 py3-gobject3 iproute2 dbus opencore-amr vo-amrwbenc pulseaudio-utils"
+checkdepends="python3"
+install="$pkgname.post-install $pkgname.post-upgrade $pkgname.pre-deinstall"
+source="s21-modem-src.tar.gz"
+builddir="$srcdir/s21-modem"
+
+check() {
+	make check
+}
+
+package() {
+	make install DESTDIR="$pkgdir"
+}

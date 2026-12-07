@@ -1,0 +1,932 @@
+diff -urN a/drivers/video/fbdev/exynos/dpu30/decon.h b/drivers/video/fbdev/exynos/dpu30/decon.h
+--- a/drivers/video/fbdev/exynos/dpu30/decon.h	2026-11-13 19:23:35.668264487 +0100
++++ b/drivers/video/fbdev/exynos/dpu30/decon.h	2026-11-13 19:23:50.214340018 +0100
+@@ -1816,6 +1816,8 @@
+ 		struct vrr_config_data *vrr_config);
+ void dpu_set_vrr_config(struct decon_device *decon,
+ 		struct vrr_config_data *vrr_config);
++/* for t2s_drm (postmarketOS): set the refresh rate without the HWC */
++int dpu_t2s_set_vrr(u32 fps, u32 mode);
+ 
+ /* DPHY PLL frequency hopping feature related functions */
+ void dpu_init_freq_hop(struct decon_device *decon);
+diff -urN a/drivers/video/fbdev/exynos/dpu30/Kconfig b/drivers/video/fbdev/exynos/dpu30/Kconfig
+--- a/drivers/video/fbdev/exynos/dpu30/Kconfig	2025-12-12 15:01:47.000000000 +0100
++++ b/drivers/video/fbdev/exynos/dpu30/Kconfig	2026-11-13 15:44:17.098104043 +0100
+@@ -260,3 +260,10 @@
+ 	default n
+ 	help
+ 	  enable KUNIT test for Displayport driver
++
++config DRM_T2S_DECON
++	tristate "DRM/KMS device on the decon framebuffer (Galaxy S21+)"
++	depends on EXYNOS_DPU30 && DRM_KMS_HELPER && DRM_GEM_SHMEM_HELPER
++	help
++	  Minimal CPU-only KMS driver that copies frames into the decon fbdev
++	  framebuffer and sends them with pan_display.
+diff -urN a/drivers/video/fbdev/exynos/dpu30/Makefile b/drivers/video/fbdev/exynos/dpu30/Makefile
+--- a/drivers/video/fbdev/exynos/dpu30/Makefile	2025-12-12 15:01:47.000000000 +0100
++++ b/drivers/video/fbdev/exynos/dpu30/Makefile	2026-11-13 15:44:17.096902172 +0100
+@@ -57,3 +57,4 @@
+ 									./panels/panel-samsung-s6e3had.o\
+ 									./panels/panel-samsung-emul.o
+ endif
++obj-$(CONFIG_DRM_T2S_DECON) += t2s_drm.o
+diff -urN a/drivers/video/fbdev/exynos/dpu30/t2s_drm.c b/drivers/video/fbdev/exynos/dpu30/t2s_drm.c
+--- a/drivers/video/fbdev/exynos/dpu30/t2s_drm.c	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/video/fbdev/exynos/dpu30/t2s_drm.c	2026-11-13 19:24:09.337146766 +0100
+@@ -0,0 +1,850 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * t2s_drm - minimal DRM/KMS device on top of the Samsung decon framebuffer
++ * (Galaxy S21+, Exynos 2100, command-mode DSI panel).
++ *
++ * The SoC display engine has no DRM driver in this kernel, only Samsung's
++ * dpu/decon fbdev driver, which sends a frame to the panel only on
++ * FBIOPAN_DISPLAY. This driver gives userspace a normal KMS device instead:
++ * clients draw into shmem buffers; on each commit the damaged area is copied
++ * into the decon framebuffer memory (alpha forced opaque, since decon blends
++ * with per-pixel alpha) and the frame is sent with the decon's pan_display.
++ * Enabling/disabling the CRTC unblanks/powers down the panel.
++ *
++ * Speed: the decon memory is an uncached ION buffer, so writes go through a
++ * second, cached mapping of the same pages, and only the written cache lines
++ * are cleaned afterwards. The decon framebuffer is two panels high; frames are
++ * drawn into the half not on screen and pan_display (which blocks until the
++ * decon has switched, ~13 ms) runs in a worker, so the compositor can render
++ * the next frame meanwhile.
++ *
++ * Everything is drawn by the CPU. The decon framebuffer must have no other
++ * user (stop t2s-fbmirror first): closing it from userspace powers the panel off.
++ */
++#include <linux/delay.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-direction.h>
++#include <linux/dma-mapping.h>
++#include <linux/fb.h>
++#include <linux/ktime.h>
++#include <linux/list.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/scatterlist.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_connector.h>
++#include <drm/drm_damage_helper.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_file.h>
++#include <drm/drm_fourcc.h>
++#include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_gem_shmem_helper.h>
++#include <drm/drm_ioctl.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_probe_helper.h>
++#include <drm/drm_rect.h>
++#include <drm/drm_simple_kms_helper.h>
++#include <drm/drm_vblank.h>
++
++#include "decon.h"
++
++#define DRIVER_NAME "t2s_drm"
++
++/* Galaxy S21+: 6.7" 20:9 panel */
++#define PANEL_WIDTH_MM	70
++#define PANEL_HEIGHT_MM	155
++
++static bool alpha_fix = true;
++module_param(alpha_fix, bool, 0644);
++MODULE_PARM_DESC(alpha_fix, "Force pixels opaque when copying (default: on)");
++
++static unsigned int stats;
++module_param(stats, uint, 0644);
++MODULE_PARM_DESC(stats, "Log average copy/send times every N frames (0 = off)");
++
++static unsigned int refresh = 120;
++module_param(refresh, uint, 0444);
++MODULE_PARM_DESC(refresh, "Panel refresh rate in Hz, set on every panel power-on (default 120, the panel's maximum; 0 = leave the panel as it is)");
++
++static unsigned int min_frame_us;
++module_param(min_frame_us, uint, 0644);
++MODULE_PARM_DESC(min_frame_us, "Minimum time between frames sent to the panel (default: 0)");
++
++static bool cached = true;
++module_param(cached, bool, 0444);
++MODULE_PARM_DESC(cached, "Write through a cached mapping and clean it (default: on)");
++
++static bool double_buffer = true;
++module_param(double_buffer, bool, 0444);
++MODULE_PARM_DESC(double_buffer, "Draw into the off-screen half, send in a worker (default: on)");
++
++struct t2s_drm {
++	struct drm_device drm; /* first: drm_dev_release() kfree()s it */
++	struct drm_simple_display_pipe pipe;
++	struct drm_connector conn;
++	struct drm_display_mode mode;
++
++	struct fb_info *info;	/* decon0 default window */
++	struct dma_buf *dbuf;	/* its pixel memory */
++	struct device *dma_dev;	/* device the decon mapped it for */
++	u8 *uc_vaddr;		/* ION's (uncached) kernel mapping */
++	u8 *vaddr;		/* where we write: cached alias or uc_vaddr */
++	struct page **pages;	/* pages of the buffer, for the cached alias */
++	unsigned int npages;
++	u32 pitch, width, height;
++	unsigned int nbufs;	/* 1 or 2 panel-sized buffers */
++	bool swap_rb;		/* decon memory is ABGR instead of ARGB */
++	bool on;
++
++	unsigned int back;	/* buffer to draw into next */
++	struct drm_rect prev_damage; /* drawn into the other buffer last time */
++	struct work_struct send_work;
++	unsigned int send_buf;
++	ktime_t last_frame;
++
++	/* cached read mappings of client framebuffers (struct t2s_src) */
++	struct mutex src_lock;
++	struct list_head srcs;
++
++	/* stats */
++	unsigned int n;
++	s64 copy_us, flush_us, send_us, wait_us, px;
++};
++
++/*
++ * drm_gem_shmem_vmap() maps buffers write-combined in 5.4, and reading them
++ * that way is ~10x slower than the copy itself. So each framebuffer also gets
++ * a cached mapping of its pages, invalidated before every read (clients write
++ * through write-combined mappings, which bypass the cache).
++ */
++struct t2s_src {
++	struct list_head node;
++	struct drm_framebuffer *fb;
++	void *vaddr;
++	struct page **pages;
++	unsigned int npages;
++};
++
++static struct platform_device *t2s_pdev;
++
++static struct t2s_drm *to_t2s(struct drm_device *drm)
++{
++	return container_of(drm, struct t2s_drm, drm);
++}
++
++/*
++ * Cache maintenance for bytes [start, end) of a buffer made of @pages:
++ * DMA_TO_DEVICE cleans (after we wrote), DMA_FROM_DEVICE invalidates (before
++ * we read memory others wrote without the cache).
++ */
++static void t2s_sync(struct t2s_drm *t, struct page **pages, unsigned int npages,
++		     size_t start, size_t end, enum dma_data_direction dir)
++{
++	struct device *dev = t->dma_dev ? t->dma_dev : &t2s_pdev->dev;
++	struct scatterlist sg;
++	unsigned int first, last, i, j;
++
++	if (!pages || end <= start)
++		return;
++	first = start >> PAGE_SHIFT;
++	last = min_t(unsigned int, (end - 1) >> PAGE_SHIFT, npages - 1);
++
++	for (i = first; i <= last; i = j) {
++		/* merge physically contiguous pages into one sync */
++		for (j = i + 1; j <= last && page_to_pfn(pages[j]) ==
++					    page_to_pfn(pages[j - 1]) + 1; j++)
++			;
++		sg_init_table(&sg, 1);
++		sg_set_page(&sg, pages[i], (j - i) << PAGE_SHIFT, 0);
++		sg_dma_address(&sg) = page_to_phys(pages[i]);
++		sg_dma_len(&sg) = sg.length;
++		if (dir == DMA_TO_DEVICE)
++			dma_sync_sg_for_device(dev, &sg, 1, DMA_TO_DEVICE);
++		else
++			dma_sync_sg_for_cpu(dev, &sg, 1, DMA_FROM_DEVICE);
++	}
++}
++
++static void t2s_flush(struct t2s_drm *t, size_t start, size_t end)
++{
++	t2s_sync(t, t->pages, t->npages, start, end, DMA_TO_DEVICE);
++}
++
++static struct t2s_src *t2s_src_find(struct t2s_drm *t, struct drm_framebuffer *fb)
++{
++	struct t2s_src *s;
++
++	list_for_each_entry(s, &t->srcs, node)
++		if (s->fb == fb)
++			return s;
++	return NULL;
++}
++
++/* rows [y1, y2) of @r: invalidate the source, copy, clean the destination */
++static void t2s_copy_rows(struct t2s_drm *t, struct drm_framebuffer *fb,
++			  struct t2s_src *s, const void *src, const struct drm_rect *r,
++			  int y1, int y2, unsigned int buf)
++{
++	const u32 amask = alpha_fix ? 0xff000000u : 0;
++	const size_t base = (size_t)buf * t->height * t->pitch;
++	const size_t off = fb->offsets[0];
++	int x, y;
++
++	if (s)
++		t2s_sync(t, s->pages, s->npages, off + y1 * fb->pitches[0] + r->x1 * 4,
++			 off + (y2 - 1) * fb->pitches[0] + r->x2 * 4, DMA_FROM_DEVICE);
++
++	for (y = y1; y < y2; y++) {
++		const u32 *in = src + off + y * fb->pitches[0];
++		u32 *out = (u32 *)(t->vaddr + base + y * t->pitch);
++
++		if (!t->swap_rb) {
++			for (x = r->x1; x < r->x2; x++)
++				out[x] = in[x] | amask;
++		} else {
++			for (x = r->x1; x < r->x2; x++) {
++				u32 p = in[x];
++
++				out[x] = (p & 0xff00ff00u) | ((p >> 16) & 0xff) |
++					 ((p & 0xff) << 16) | amask;
++			}
++		}
++	}
++
++	t2s_flush(t, base + y1 * t->pitch + r->x1 * 4, base + (y2 - 1) * t->pitch + r->x2 * 4);
++}
++
++/*
++ * Big copies are split into strips done in parallel on the fast cores
++ * (Exynos 2100: cpu0-3 Cortex-A55, cpu4-6 A78, cpu7 X1); a kworker left to
++ * the scheduler tends to run on a little core and copies ~4x slower.
++ */
++#define T2S_STRIPS	4
++#define T2S_STRIP_MIN_PX	(64 * 1024)
++
++struct t2s_strip {
++	struct work_struct work;
++	struct t2s_drm *t;
++	struct drm_framebuffer *fb;
++	struct t2s_src *s;
++	const void *src;
++	const struct drm_rect *r;
++	int y1, y2;
++	unsigned int buf;
++};
++
++static void t2s_strip_work(struct work_struct *work)
++{
++	struct t2s_strip *st = container_of(work, struct t2s_strip, work);
++
++	t2s_copy_rows(st->t, st->fb, st->s, st->src, st->r, st->y1, st->y2, st->buf);
++}
++
++static unsigned int strip_cpus = 0xf0;
++module_param(strip_cpus, uint, 0644);
++MODULE_PARM_DESC(strip_cpus, "CPU mask for parallel copies (default: 0xf0, the big cores; 0 = no strips)");
++
++static void t2s_copy_rect(struct t2s_drm *t, struct drm_framebuffer *fb,
++			  const struct drm_rect *r, unsigned int buf)
++{
++	struct t2s_strip strips[T2S_STRIPS];
++	ktime_t t0 = ktime_get();
++	struct t2s_src *s;
++	void *wc, *src;
++	int h = r->y2 - r->y1, n = 0, i, cpu;
++
++	/* cheap: the mapping is kept for the framebuffer's lifetime (t2s_fb_create) */
++	wc = drm_gem_shmem_vmap(fb->obj[0]);
++	if (!wc)
++		return;
++	mutex_lock(&t->src_lock);
++	s = t2s_src_find(t, fb);
++	mutex_unlock(&t->src_lock);
++	src = s ? s->vaddr : wc;
++
++	if (strip_cpus && (s64)(r->x2 - r->x1) * h >= T2S_STRIP_MIN_PX && h >= T2S_STRIPS) {
++		for_each_online_cpu(cpu) {
++			if (n == T2S_STRIPS || cpu >= 32 || !(strip_cpus & BIT(cpu)))
++				continue;
++			strips[n].t = t;
++			strips[n].fb = fb;
++			strips[n].s = s;
++			strips[n].src = src;
++			strips[n].r = r;
++			strips[n].buf = buf;
++			INIT_WORK_ONSTACK(&strips[n].work, t2s_strip_work);
++			n++;
++		}
++		for (i = 0; i < n; i++) {
++			strips[i].y1 = r->y1 + h * i / n;
++			strips[i].y2 = r->y1 + h * (i + 1) / n;
++		}
++		i = 0;
++		for_each_online_cpu(cpu) {
++			if (i == n)
++				break;
++			if (cpu >= 32 || !(strip_cpus & BIT(cpu)))
++				continue;
++			queue_work_on(cpu, system_highpri_wq, &strips[i++].work);
++		}
++		for (i = 0; i < n; i++) {
++			flush_work(&strips[i].work);
++			destroy_work_on_stack(&strips[i].work);
++		}
++	}
++	if (!n)
++		t2s_copy_rows(t, fb, s, src, r, r->y1, r->y2, buf);
++
++	drm_gem_shmem_vunmap(fb->obj[0], wc);
++	t->copy_us += ktime_us_delta(ktime_get(), t0);
++	t->px += (s64)(r->x2 - r->x1) * h;
++}
++
++/* Show buffer @buf: blocks until the decon has switched to it (~13 ms). */
++static void t2s_send_frame(struct t2s_drm *t, unsigned int buf)
++{
++	struct fb_var_screeninfo var;
++	ktime_t t0 = ktime_get();
++	s64 since = ktime_us_delta(t0, t->last_frame);
++	int ret;
++
++	if (min_frame_us && since >= 0 && since < min_frame_us)
++		usleep_range(min_frame_us - since, min_frame_us - since + 1000);
++
++	t->wait_us += ktime_us_delta(ktime_get(), t0);
++	t0 = ktime_get();
++	lock_fb_info(t->info);
++	var = t->info->var;
++	var.xoffset = 0;
++	var.yoffset = buf * t->height;
++	ret = fb_pan_display(t->info, &var);
++	unlock_fb_info(t->info);
++	if (ret)
++		DRM_DEV_ERROR_RATELIMITED(t->drm.dev, "pan_display: %d\n", ret);
++
++	t->last_frame = ktime_get();
++	t->send_us += ktime_us_delta(t->last_frame, t0);
++	if (stats && ++t->n >= stats) {
++		pr_info(DRIVER_NAME ": %u frames: copy %lld us (%lld kpx), wait %lld us, send %lld us avg\n",
++			t->n, t->copy_us / t->n, t->px / t->n / 1000,
++			t->wait_us / t->n, t->send_us / t->n);
++		t->n = 0;
++		t->copy_us = t->flush_us = t->send_us = t->wait_us = t->px = 0;
++	}
++}
++
++static void t2s_send_work(struct work_struct *work)
++{
++	struct t2s_drm *t = container_of(work, struct t2s_drm, send_work);
++
++	t2s_send_frame(t, t->send_buf);
++}
++
++static int t2s_blank(struct t2s_drm *t, int mode)
++{
++	int ret;
++
++	lock_fb_info(t->info);
++	ret = t->info->fbops->fb_blank(mode, t->info);
++	unlock_fb_info(t->info);
++	if (ret)
++		DRM_DEV_ERROR(t->drm.dev, "blank(%d): %d\n", mode, ret);
++	return ret;
++}
++
++static enum drm_mode_status t2s_pipe_mode_valid(struct drm_crtc *crtc,
++						const struct drm_display_mode *mode)
++{
++	struct t2s_drm *t = to_t2s(crtc->dev);
++
++	if (mode->hdisplay != t->width || mode->vdisplay != t->height)
++		return MODE_BAD;
++	return MODE_OK;
++}
++
++static int t2s_pipe_check(struct drm_simple_display_pipe *pipe,
++			  struct drm_plane_state *plane_state,
++			  struct drm_crtc_state *crtc_state)
++{
++	struct t2s_drm *t = to_t2s(pipe->crtc.dev);
++	struct drm_framebuffer *fb = plane_state->fb;
++
++	if (!fb)
++		return 0;
++	/* the plane always covers the whole panel */
++	if (fb->width != t->width || fb->height != t->height ||
++	    plane_state->crtc_x || plane_state->crtc_y ||
++	    plane_state->src_x || plane_state->src_y)
++		return -EINVAL;
++	return 0;
++}
++
++/*
++ * Switch decon and the panel to the requested rate (dpu_t2s_set_vrr is the
++ * kernel-side equivalent of Android's VRR request). Only works while decon
++ * is on, so it runs after every unblank.
++ */
++static void t2s_set_refresh(void)
++{
++	int ret;
++
++	if (!refresh)
++		return;
++	ret = dpu_t2s_set_vrr(refresh, WIN_VRR_HS_MODE);
++	if (ret)
++		pr_warn(DRIVER_NAME ": could not set %u Hz (%d)\n", refresh, ret);
++}
++
++static void t2s_pipe_enable(struct drm_simple_display_pipe *pipe,
++			    struct drm_crtc_state *crtc_state,
++			    struct drm_plane_state *plane_state)
++{
++	struct t2s_drm *t = to_t2s(pipe->crtc.dev);
++	struct drm_rect all = { 0, 0, t->width, t->height };
++
++	t2s_blank(t, FB_BLANK_UNBLANK);
++	t2s_set_refresh();
++	t->on = true;
++	t->back = 0;
++	if (plane_state->fb)
++		t2s_copy_rect(t, plane_state->fb, &all, t->back);
++	t2s_send_frame(t, t->back);
++	/* the other buffer is stale everywhere */
++	t->prev_damage = all;
++	t->back = t->nbufs - 1 - t->back;
++}
++
++static void t2s_pipe_disable(struct drm_simple_display_pipe *pipe)
++{
++	struct t2s_drm *t = to_t2s(pipe->crtc.dev);
++
++	flush_work(&t->send_work);
++	t->on = false;
++	t2s_blank(t, FB_BLANK_POWERDOWN);
++}
++
++static void t2s_pipe_update(struct drm_simple_display_pipe *pipe,
++			    struct drm_plane_state *old_state)
++{
++	struct t2s_drm *t = to_t2s(pipe->crtc.dev);
++	struct drm_plane_state *state = pipe->plane.state;
++	struct drm_crtc *crtc = &pipe->crtc;
++	struct drm_rect rect, clip = { 0, 0, t->width, t->height };
++
++	if (t->on && state->fb &&
++	    drm_atomic_helper_damage_merged(old_state, state, &rect) &&
++	    drm_rect_intersect(&rect, &clip)) {
++		/* the previous frame must be on screen before its buffer is reused */
++		flush_work(&t->send_work);
++
++		if (t->nbufs > 1) {
++			/*
++			 * The back buffer last got the frame before the previous
++			 * one: bring it up to date with both damages.
++			 */
++			struct drm_rect both = rect;
++
++			both.x1 = min(rect.x1, t->prev_damage.x1);
++			both.y1 = min(rect.y1, t->prev_damage.y1);
++			both.x2 = max(rect.x2, t->prev_damage.x2);
++			both.y2 = max(rect.y2, t->prev_damage.y2);
++			t2s_copy_rect(t, state->fb, &both, t->back);
++			t->prev_damage = rect;
++
++			t->send_buf = t->back;
++			t->back = 1 - t->back;
++			queue_work(system_highpri_wq, &t->send_work);
++		} else {
++			t2s_copy_rect(t, state->fb, &rect, 0);
++			t2s_send_frame(t, 0);
++		}
++	}
++
++	/*
++	 * No vblank interrupt: complete the page flip now. The client's buffer
++	 * has been copied, so it may be reused; the panel update finishes in
++	 * the worker.
++	 */
++	if (crtc->state->event) {
++		spin_lock_irq(&crtc->dev->event_lock);
++		drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		crtc->state->event = NULL;
++		spin_unlock_irq(&crtc->dev->event_lock);
++	}
++}
++
++static const struct drm_simple_display_pipe_funcs t2s_pipe_funcs = {
++	.mode_valid = t2s_pipe_mode_valid,
++	.check = t2s_pipe_check,
++	.enable = t2s_pipe_enable,
++	.disable = t2s_pipe_disable,
++	.update = t2s_pipe_update,
++	.prepare_fb = drm_gem_fb_simple_display_pipe_prepare_fb,
++};
++
++static int t2s_conn_get_modes(struct drm_connector *conn)
++{
++	struct t2s_drm *t = to_t2s(conn->dev);
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_duplicate(conn->dev, &t->mode);
++	if (!mode)
++		return 0;
++	drm_mode_set_name(mode);
++	mode->type |= DRM_MODE_TYPE_PREFERRED;
++	drm_mode_probed_add(conn, mode);
++
++	conn->display_info.width_mm = mode->width_mm;
++	conn->display_info.height_mm = mode->height_mm;
++	return 1;
++}
++
++static const struct drm_connector_helper_funcs t2s_conn_helper_funcs = {
++	.get_modes = t2s_conn_get_modes,
++};
++
++static const struct drm_connector_funcs t2s_conn_funcs = {
++	.fill_modes = drm_helper_probe_single_connector_modes,
++	.destroy = drm_connector_cleanup,
++	.reset = drm_atomic_helper_connector_reset,
++	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
++	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
++};
++
++/*
++ * Framebuffers keep their buffer vmapped for their whole lifetime, so the
++ * per-frame drm_gem_shmem_vmap()/vunmap() pair is only a refcount change
++ * instead of mapping and unmapping ~10 MB of pages on every frame.
++ */
++static void t2s_fb_destroy(struct drm_framebuffer *fb)
++{
++	struct t2s_drm *t = to_t2s(fb->dev);
++	struct t2s_src *s;
++
++	mutex_lock(&t->src_lock);
++	s = t2s_src_find(t, fb);
++	if (s)
++		list_del(&s->node);
++	mutex_unlock(&t->src_lock);
++	if (s) {
++		vunmap(s->vaddr);
++		kfree(s);
++	}
++	if (fb->obj[0])
++		drm_gem_shmem_vunmap(fb->obj[0], to_drm_gem_shmem_obj(fb->obj[0])->vaddr);
++	drm_gem_fb_destroy(fb);
++}
++
++static const struct drm_framebuffer_funcs t2s_fb_funcs = {
++	.destroy = t2s_fb_destroy,
++	.create_handle = drm_gem_fb_create_handle,
++	.dirty = drm_atomic_helper_dirtyfb,
++};
++
++static struct drm_framebuffer *t2s_fb_create(struct drm_device *drm,
++					     struct drm_file *file,
++					     const struct drm_mode_fb_cmd2 *cmd)
++{
++	struct t2s_drm *t = to_t2s(drm);
++	struct drm_gem_shmem_object *shmem;
++	struct drm_framebuffer *fb;
++
++	if (cmd->pixel_format != DRM_FORMAT_XRGB8888 &&
++	    cmd->pixel_format != DRM_FORMAT_ARGB8888)
++		return ERR_PTR(-EINVAL);
++	fb = drm_gem_fb_create_with_dirty(drm, file, cmd);
++	if (IS_ERR(fb))
++		return fb;
++	if (!drm_gem_shmem_vmap(fb->obj[0]))
++		return fb;
++	fb->funcs = &t2s_fb_funcs;
++
++	/* cached read mapping (not for imported buffers: no page array) */
++	shmem = to_drm_gem_shmem_obj(fb->obj[0]);
++	if (cached && shmem->pages && !fb->obj[0]->import_attach) {
++		struct t2s_src *s = kzalloc(sizeof(*s), GFP_KERNEL);
++
++		if (s) {
++			s->fb = fb;
++			s->pages = shmem->pages;
++			s->npages = fb->obj[0]->size >> PAGE_SHIFT;
++			s->vaddr = vmap(s->pages, s->npages, VM_MAP, PAGE_KERNEL);
++			if (s->vaddr) {
++				mutex_lock(&t->src_lock);
++				list_add(&s->node, &t->srcs);
++				mutex_unlock(&t->src_lock);
++			} else {
++				kfree(s);
++			}
++		}
++	}
++	return fb;
++}
++
++static const struct drm_mode_config_funcs t2s_mode_config_funcs = {
++	.fb_create = t2s_fb_create,
++	.atomic_check = drm_atomic_helper_check,
++	.atomic_commit = drm_atomic_helper_commit,
++};
++
++static const u32 t2s_formats[] = {
++	DRM_FORMAT_XRGB8888,
++	DRM_FORMAT_ARGB8888,
++};
++
++static const u64 t2s_modifiers[] = {
++	DRM_FORMAT_MOD_LINEAR,
++	DRM_FORMAT_MOD_INVALID
++};
++
++static void t2s_release(struct drm_device *drm)
++{
++	struct t2s_drm *t = to_t2s(drm);
++
++	drm_mode_config_cleanup(drm);
++	drm_dev_fini(drm);
++	if (t->vaddr && t->vaddr != t->uc_vaddr)
++		vunmap(t->vaddr);
++	kvfree(t->pages);
++	if (t->uc_vaddr)
++		dma_buf_vunmap(t->dbuf, t->uc_vaddr);
++	if (t->dbuf)
++		dma_buf_put(t->dbuf);
++	kfree(t);
++}
++
++DEFINE_DRM_GEM_SHMEM_FOPS(t2s_fops);
++
++/*
++ * GPU rendering (Mesa kmsro + Panfrost) allocates scanout buffers as dumb
++ * buffers here and exports them to the GPU with PRIME. Linux 5.4 still
++ * flags PRIME_HANDLE_TO_FD / FD_TO_HANDLE with DRM_AUTH; mainline dropped
++ * that in 5.8 ("drm: remove DRM_AUTH from PRIME_TO/FROM_HANDLE ioctls").
++ * wlroots opens a second, plain (unauthenticated) fd on this primary node
++ * for its GBM allocator because there is no render node, so the export
++ * failed with EACCES and phoc ended up with no output. Treat every opener
++ * as authenticated, as mainline effectively does for PRIME. Mode setting
++ * still requires DRM master; on this single-user phone the extra reach
++ * (legacy GEM flink names) is acceptable.
++ */
++static int t2s_drm_open(struct drm_device *dev, struct drm_file *file)
++{
++	file->authenticated = true;
++	return 0;
++}
++
++static struct drm_driver t2s_driver = {
++	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
++	.name = DRIVER_NAME,
++	.desc = "DRM on Samsung decon fbdev (Galaxy S21+)",
++	.date = "20261113",
++	.major = 1,
++	.minor = 2,
++	.open = t2s_drm_open,
++	.fops = &t2s_fops,
++	.release = t2s_release,
++	DRM_GEM_SHMEM_DRIVER_OPS,
++};
++
++/* decon0's default window: the panel framebuffer (fb1 on this phone) */
++static int t2s_find_decon(struct t2s_drm *t)
++{
++	struct decon_device *decon = decon_drvdata[0];
++	struct decon_win *win;
++	struct fb_var_screeninfo *v;
++	struct sg_table *sgt;
++	struct scatterlist *sg;
++	void *vaddr;
++
++	if (!decon || decon->dt.out_type != DECON_OUT_DSI)
++		return -ENODEV;
++	if (decon->dt.dft_win < 0 || decon->dt.dft_win >= MAX_DECON_WIN)
++		return -ENODEV;
++	win = decon->win[decon->dt.dft_win];
++	if (!win || !win->fbinfo || !win->dma_buf_data[0].dma_buf)
++		return -ENODEV;
++
++	t->info = win->fbinfo;
++	v = &t->info->var;
++	if (v->bits_per_pixel != 32) {
++		pr_err(DRIVER_NAME ": decon fb is %u bpp, need 32\n", v->bits_per_pixel);
++		return -EINVAL;
++	}
++	t->width = v->xres;
++	t->height = v->yres;
++	t->pitch = t->info->fix.line_length;
++	t->swap_rb = v->red.offset == 0 && v->blue.offset == 16;
++	if (t->pitch < t->width * 4)
++		return -EINVAL;
++
++	t->dbuf = win->dma_buf_data[0].dma_buf;
++	get_dma_buf(t->dbuf);
++	vaddr = dma_buf_vmap(t->dbuf);
++	if (IS_ERR_OR_NULL(vaddr)) {
++		dma_buf_put(t->dbuf);
++		t->dbuf = NULL;
++		return -ENOMEM;
++	}
++	t->uc_vaddr = vaddr;
++	t->vaddr = vaddr;
++
++	/* two panel-sized halves (yres_virtual is 2 x yres) allow double buffering */
++	t->nbufs = 1;
++	if (double_buffer && v->yres_virtual >= 2 * v->yres &&
++	    t->dbuf->size >= 2 * (size_t)t->pitch * t->height)
++		t->nbufs = 2;
++
++	/* cached alias of the same pages, cleaned after each write */
++	sgt = win->dma_buf_data[0].sg_table;
++	if (cached && sgt && win->dma_buf_data[0].attachment) {
++		unsigned int n = 0, i;
++
++		t->dma_dev = win->dma_buf_data[0].attachment->dev;
++		t->npages = PAGE_ALIGN(t->dbuf->size) >> PAGE_SHIFT;
++		t->pages = kvmalloc_array(t->npages, sizeof(*t->pages), GFP_KERNEL);
++		if (t->pages) {
++			for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
++				unsigned int k, len = sg->length >> PAGE_SHIFT;
++
++				for (k = 0; k < len && n < t->npages; k++)
++					t->pages[n++] = nth_page(sg_page(sg), k);
++			}
++			if (n == t->npages)
++				vaddr = vmap(t->pages, n, VM_MAP, PAGE_KERNEL);
++			else
++				vaddr = NULL;
++			if (vaddr) {
++				t->vaddr = vaddr;
++			} else {
++				pr_warn(DRIVER_NAME ": no cached mapping (%u/%u pages), writing uncached\n",
++					n, t->npages);
++				kvfree(t->pages);
++				t->pages = NULL;
++			}
++		}
++	}
++
++	pr_info(DRIVER_NAME ": decon fb %ux%u pitch %u, red@%u blue@%u alpha@%u/%u%s, %u buffer(s), %s\n",
++		t->width, t->height, t->pitch, v->red.offset, v->blue.offset,
++		v->transp.offset, v->transp.length, t->swap_rb ? " (swapping R/B)" : "",
++		t->nbufs, t->pages ? "cached" : "uncached");
++	return 0;
++}
++
++static int __init t2s_drm_init(void)
++{
++	struct drm_display_mode mode = {
++		DRM_SIMPLE_MODE(0, 0, PANEL_WIDTH_MM, PANEL_HEIGHT_MM),
++	};
++	struct drm_device *drm;
++	struct t2s_drm *t;
++	unsigned int fps;
++	int ret;
++
++	t2s_pdev = platform_device_register_simple(DRIVER_NAME, -1, NULL, 0);
++	if (IS_ERR(t2s_pdev))
++		return PTR_ERR(t2s_pdev);
++	ret = dma_coerce_mask_and_coherent(&t2s_pdev->dev, DMA_BIT_MASK(64));
++	if (ret)
++		goto err_pdev;
++
++	t = kzalloc(sizeof(*t), GFP_KERNEL);
++	if (!t) {
++		ret = -ENOMEM;
++		goto err_pdev;
++	}
++	drm = &t->drm;
++	INIT_WORK(&t->send_work, t2s_send_work);
++	mutex_init(&t->src_lock);
++	INIT_LIST_HEAD(&t->srcs);
++	ret = drm_dev_init(drm, &t2s_driver, &t2s_pdev->dev);
++	if (ret) {
++		kfree(t);
++		goto err_pdev;
++	}
++	/* from here on drm_dev_put() frees t (t2s_release) */
++
++	ret = t2s_find_decon(t);
++	if (ret)
++		goto err_put;
++
++	t->mode = mode;
++	t->mode.hdisplay = t->mode.hsync_start = t->mode.hsync_end = t->mode.htotal = t->width;
++	t->mode.vdisplay = t->mode.vsync_start = t->mode.vsync_end = t->mode.vtotal = t->height;
++	/*
++	 * Report the rate the panel runs at: the one set on power-on
++	 * (refresh), or with refresh=0 the panel's current rate. The
++	 * command-mode panel paces frames with its TE signal. The clock is set
++	 * so compositors that compute the refresh from it get the same value.
++	 */
++	t2s_set_refresh();	/* if decon is on now; again on every enable */
++	fps = refresh;
++	if (!fps && decon_drvdata[0] && decon_drvdata[0]->lcd_info)
++		fps = decon_drvdata[0]->lcd_info->fps;
++	if (fps < 24 || fps > 240)
++		fps = 60;
++	t->mode.clock = t->width * t->height / 1000 * fps;
++	t->mode.vrefresh = fps;
++	pr_info(DRIVER_NAME ": mode %ux%u@%u\n", t->width, t->height, fps);
++
++	drm_mode_config_init(drm);
++	drm->mode_config.min_width = t->width;
++	drm->mode_config.max_width = t->width;
++	drm->mode_config.min_height = t->height;
++	drm->mode_config.max_height = t->height;
++	drm->mode_config.preferred_depth = 24;
++	drm->mode_config.funcs = &t2s_mode_config_funcs;
++
++	drm_connector_helper_add(&t->conn, &t2s_conn_helper_funcs);
++	ret = drm_connector_init(drm, &t->conn, &t2s_conn_funcs, DRM_MODE_CONNECTOR_DSI);
++	if (ret)
++		goto err_put;
++
++	ret = drm_simple_display_pipe_init(drm, &t->pipe, &t2s_pipe_funcs,
++					   t2s_formats, ARRAY_SIZE(t2s_formats),
++					   t2s_modifiers, &t->conn);
++	if (ret)
++		goto err_put;
++	drm_plane_enable_fb_damage_clips(&t->pipe.plane);
++
++	drm_mode_config_reset(drm);
++	platform_set_drvdata(t2s_pdev, drm);
++
++	ret = drm_dev_register(drm, 0);
++	if (ret)
++		goto err_put;
++
++	DRM_INFO("%s: %ux%u panel ready (card%d)\n", DRIVER_NAME, t->width, t->height,
++		 drm->primary->index);
++	return 0;
++
++err_put:
++	drm_dev_put(drm);
++err_pdev:
++	platform_device_unregister(t2s_pdev);
++	return ret;
++}
++
++static void __exit t2s_drm_exit(void)
++{
++	struct drm_device *drm = platform_get_drvdata(t2s_pdev);
++
++	drm_dev_unregister(drm);
++	drm_atomic_helper_shutdown(drm);
++	flush_work(&to_t2s(drm)->send_work);
++	drm_dev_put(drm);
++	platform_device_unregister(t2s_pdev);
++}
++
++module_init(t2s_drm_init);
++module_exit(t2s_drm_exit);
++
++MODULE_DESCRIPTION("DRM/KMS on the Samsung decon framebuffer (Galaxy S21+)");
++MODULE_LICENSE("GPL");
++MODULE_SOFTDEP("pre: dpu");
+diff -urN a/drivers/video/fbdev/exynos/dpu30/win_update.c b/drivers/video/fbdev/exynos/dpu30/win_update.c
+--- a/drivers/video/fbdev/exynos/dpu30/win_update.c	2026-11-13 19:23:35.658965611 +0100
++++ b/drivers/video/fbdev/exynos/dpu30/win_update.c	2026-11-13 19:23:50.214492050 +0100
+@@ -1326,3 +1326,40 @@
+ 	decon_info("multi-resolution feature is enabled\n");
+ 	decon->mres_enabled = true;
+ }
++
++#if IS_ENABLED(CONFIG_MCD_PANEL)
++/*
++ * t2s_drm (postmarketOS DRM/KMS wrapper) has no HWC to send a VRR request
++ * through S3CFB_WIN_CONFIG. Do what the "vrr" debugfs file does (this
++ * kernel has no debugfs): update decon's lcd_info (fps, cmd_lp_ref, EWR,
++ * TE skip) and switch the panel display mode. Writing only the panel's
++ * sysfs display_mode switches the panel but leaves decon timed for the old
++ * rate, which caps frames at the old rate.
++ */
++int dpu_t2s_set_vrr(u32 fps, u32 mode)
++{
++	struct decon_device *decon = get_decon_drvdata(0);
++	struct vrr_config_data vrr_config;
++	int ret = 0;
++
++	if (!decon)
++		return -ENODEV;
++	vrr_config.fps = fps;
++	vrr_config.mode = mode;
++
++	decon_hiber_block_exit(decon);
++	mutex_lock(&decon->lock);
++	if (!IS_DECON_ON_STATE(decon)) {
++		ret = -EAGAIN;
++	} else {
++		dpu_update_vrr_lcd_info(decon, &vrr_config);
++		dpu_set_vrr_config(decon, &vrr_config);
++	}
++	mutex_unlock(&decon->lock);
++	decon_hiber_unblock(decon);
++	decon_info("%s: %u Hz mode %u -> lcd fps %u (%d)\n", __func__,
++		   fps, mode, decon->lcd_info ? decon->lcd_info->fps : 0, ret);
++	return ret;
++}
++EXPORT_SYMBOL(dpu_t2s_set_vrr);
++#endif

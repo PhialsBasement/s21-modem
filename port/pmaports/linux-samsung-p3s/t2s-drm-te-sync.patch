@@ -1,0 +1,377 @@
+--- a/drivers/video/fbdev/exynos/dpu30/t2s_drm.c	2026-11-17 13:20:20.052075830 +0100
++++ b/drivers/video/fbdev/exynos/dpu30/t2s_drm.c	2026-11-17 13:20:20.059086812 +0100
+@@ -30,6 +30,21 @@
+  * only waits for the next tick for its event. Module parameter vblank=0 restores
+  * the old behaviour (events sent at once, drmWaitVBlank returns EOPNOTSUPP).
+  *
++ * TE sync (te_sync=1): pan_display returns once the decon has latched the
++ * frame on the panel's TE signal, and the decon records that TE's time. The
++ * vblank grid is re-phased to it after every sent frame (the hrtimer alone runs
++ * at an arbitrary phase to TE, and drifts), and a page flip that sent a frame
++ * completes from the send worker when the frame is latched, with the TE
++ * timestamp, instead of on the next tick. Compositors then see when frames
++ * really reach the panel, and can schedule the next one so it is copied before
++ * the next TE.
++ *
++ * Damage: each commit's damage clips are kept as a short list of rectangles
++ * (overlapping ones merged; more than T2S_MAX_CLIPS collapse to one bounding
++ * box). The back buffer is brought up to date with this commit's and the
++ * previous commit's lists, rectangle by rectangle, instead of one box around
++ * both (two small distant updates no longer copy everything between them).
++ *
+  * Everything is drawn by the CPU. The decon framebuffer must have no other
+  * user (stop t2s-fbmirror first): closing it from userspace powers the panel off.
+  */
+@@ -103,6 +118,21 @@
+ module_param(vblank, bool, 0444);
+ MODULE_PARM_DESC(vblank, "Software vblank at the panel refresh rate; page-flip events complete on it (default: on; off = events are sent at once and drmWaitVBlank is unsupported)");
+ 
++static bool te_sync = true;
++module_param(te_sync, bool, 0644);
++MODULE_PARM_DESC(te_sync, "Phase-lock vblank to the panel TE and complete page flips when the frame is latched (default: on; off = events on the next software tick)");
++
++static bool multi_damage = true;
++module_param(multi_damage, bool, 0644);
++MODULE_PARM_DESC(multi_damage, "Copy damage clips as separate rectangles (default: on; off = one merged box)");
++
++#define T2S_MAX_CLIPS	8
++
++struct t2s_damage {
++	unsigned int n;
++	struct drm_rect r[T2S_MAX_CLIPS];
++};
++
+ /*
+  * The decon fb reports ARGB (red@16, blue@0), but the DECON window is set up
+  * for ABGR: XRGB8888 frames copied as-is show with red and blue swapped
+@@ -131,9 +161,10 @@
+ 	bool on;
+ 
+ 	unsigned int back;	/* buffer to draw into next */
+-	struct drm_rect prev_damage; /* drawn into the other buffer last time */
++	struct t2s_damage prev_damage; /* drawn into the other buffer last time */
+ 	struct work_struct send_work;
+ 	unsigned int send_buf;
++	struct drm_pending_vblank_event *send_event; /* completed by send_work; event_lock */
+ 	ktime_t last_frame;
+ 
+ 	/* software vblank (see the header comment) */
+@@ -150,8 +181,8 @@
+ 	struct list_head srcs;
+ 
+ 	/* stats */
+-	unsigned int n;
+-	s64 copy_us, flush_us, send_us, wait_us, px;
++	unsigned int n, te_locks;
++	s64 copy_us, flush_us, send_us, wait_us, px, rects;
+ };
+ 
+ /*
+@@ -367,20 +398,66 @@
+ 
+ 	t->last_frame = ktime_get();
+ 	t->send_us += ktime_us_delta(t->last_frame, t0);
++
++	/*
++	 * pan_display waited for the TE that latched this frame; re-phase the
++	 * vblank grid to it. A TE time outside the call means it did not wait
++	 * (decon bypass, timeout): keep the grid.
++	 */
++	if (t->vbl && te_sync && decon_drvdata[0]) {
++		ktime_t te = READ_ONCE(decon_drvdata[0]->vsync.timestamp);
++		unsigned long flags;
++
++		if (ktime_after(te, t0) && !ktime_after(te, t->last_frame)) {
++			spin_lock_irqsave(&t->vbl_lock, flags);
++			WRITE_ONCE(t->vbl_epoch, te);
++			spin_unlock_irqrestore(&t->vbl_lock, flags);
++			t->te_locks++;
++		}
++	}
++
+ 	if (stats && ++t->n >= stats) {
+-		pr_info(DRIVER_NAME ": %u frames: copy %lld us (%lld kpx), wait %lld us, send %lld us avg\n",
++		pr_info(DRIVER_NAME ": %u frames: copy %lld us (%lld kpx, %lld.%02lld rects), wait %lld us, send %lld us avg, %u TE locks\n",
+ 			t->n, t->copy_us / t->n, t->px / t->n / 1000,
+-			t->wait_us / t->n, t->send_us / t->n);
+-		t->n = 0;
+-		t->copy_us = t->flush_us = t->send_us = t->wait_us = t->px = 0;
++			t->rects / t->n, t->rects * 100 / t->n % 100,
++			t->wait_us / t->n, t->send_us / t->n, t->te_locks);
++		t->n = t->te_locks = 0;
++		t->copy_us = t->flush_us = t->send_us = t->wait_us = t->px = t->rects = 0;
+ 	}
+ }
+ 
++/*
++ * Complete the page flip that sent this frame: count the vblank of the TE it
++ * was latched on (redundant if the hrtimer already ticked for it) and send the
++ * event with that vblank's sequence and timestamp. The vblank reference taken
++ * in t2s_pipe_update() kept vblank enabled until now.
++ */
++static void t2s_complete_flip(struct t2s_drm *t)
++{
++	struct drm_crtc *crtc = &t->pipe.crtc;
++	struct drm_pending_vblank_event *e;
++	unsigned long flags;
++
++	spin_lock_irqsave(&t->drm.event_lock, flags);
++	e = t->send_event;
++	t->send_event = NULL;
++	spin_unlock_irqrestore(&t->drm.event_lock, flags);
++	if (!e)
++		return;
++
++	drm_crtc_handle_vblank(crtc);
++	spin_lock_irqsave(&t->drm.event_lock, flags);
++	drm_crtc_send_vblank_event(crtc, e);
++	spin_unlock_irqrestore(&t->drm.event_lock, flags);
++	drm_crtc_vblank_put(crtc);
++}
++
+ static void t2s_send_work(struct work_struct *work)
+ {
+ 	struct t2s_drm *t = container_of(work, struct t2s_drm, send_work);
+ 
+ 	t2s_send_frame(t, t->send_buf);
++	t2s_complete_flip(t);
+ }
+ 
+ static int t2s_blank(struct t2s_drm *t, int mode)
+@@ -461,6 +538,13 @@
+ 	if (period <= 0 || !epoch || delta < 0)
+ 		return false;	/* the core falls back to ktime_get() */
+ 	*vblank_time = ktime_add_ns(epoch, div64_s64(delta, period) * period);
++	/*
++	 * A TE re-phase can move the grid back behind the last counted tick;
++	 * the core (called with vblank_time_lock held) would read the negative
++	 * difference as a huge vblank count jump. Never go backwards.
++	 */
++	if (ktime_before(*vblank_time, dev->vblank[pipe].time))
++		*vblank_time = dev->vblank[pipe].time;
+ 	*max_error = 0;
+ 	return true;
+ }
+@@ -469,6 +553,8 @@
+ {
+ 	struct t2s_drm *t = container_of(timer, struct t2s_drm, vbl_timer);
+ 	unsigned long flags;
++	s64 period, n;
++	ktime_t now, next;
+ 
+ 	spin_lock_irqsave(&t->vbl_lock, flags);
+ 	if (!t->vbl_run) {
+@@ -476,8 +562,18 @@
+ 		spin_unlock_irqrestore(&t->vbl_lock, flags);
+ 		return HRTIMER_NORESTART;
+ 	}
+-	/* stays on the epoch grid; skips ticks if we ran more than a period late */
+-	hrtimer_forward_now(timer, ns_to_ktime(t->frame_ns));
++	/*
++	 * Next point of the epoch grid (re-phased to TE by t2s_send_frame), at
++	 * least half a period away so a re-phase cannot cause a double tick;
++	 * skips ticks if we ran more than a period late.
++	 */
++	period = t->frame_ns;
++	now = ktime_get();
++	n = div64_s64(ktime_to_ns(ktime_sub(now, t->vbl_epoch)), period) + 1;
++	next = ktime_add_ns(t->vbl_epoch, n * period);
++	if (ktime_to_ns(ktime_sub(next, now)) < period / 2)
++		next = ktime_add_ns(next, period);
++	hrtimer_set_expires(timer, next);
+ 	spin_unlock_irqrestore(&t->vbl_lock, flags);
+ 
+ 	drm_crtc_handle_vblank(&t->pipe.crtc);
+@@ -567,7 +663,8 @@
+ 		t2s_copy_rect(t, plane_state->fb, &all, t->back);
+ 	t2s_send_frame(t, t->back);
+ 	/* the other buffer is stale everywhere */
+-	t->prev_damage = all;
++	t->prev_damage.n = 1;
++	t->prev_damage.r[0] = all;
+ 	t->back = t->nbufs - 1 - t->back;
+ 
+ 	if (t->vbl) {
+@@ -591,17 +688,92 @@
+ 	}
+ }
+ 
++static s64 t2s_area(const struct drm_rect *r)
++{
++	return (s64)drm_rect_width(r) * drm_rect_height(r);
++}
++
++/*
++ * Add @r to @d, merged with every rectangle whose bounding box with it is no
++ * larger than the two areas together (overlapping or adjoining ones: no extra
++ * pixels copied). A full list collapses into one bounding box.
++ */
++static void t2s_damage_add(struct t2s_damage *d, const struct drm_rect *r)
++{
++	struct drm_rect m = *r, b;
++	unsigned int i;
++
++again:
++	for (i = 0; i < d->n; i++) {
++		b.x1 = min(m.x1, d->r[i].x1);
++		b.y1 = min(m.y1, d->r[i].y1);
++		b.x2 = max(m.x2, d->r[i].x2);
++		b.y2 = max(m.y2, d->r[i].y2);
++		if (t2s_area(&b) <= t2s_area(&m) + t2s_area(&d->r[i])) {
++			m = b;
++			d->r[i] = d->r[--d->n];
++			goto again;
++		}
++	}
++	if (d->n == T2S_MAX_CLIPS) {
++		for (i = 0; i < d->n; i++) {
++			m.x1 = min(m.x1, d->r[i].x1);
++			m.y1 = min(m.y1, d->r[i].y1);
++			m.x2 = max(m.x2, d->r[i].x2);
++			m.y2 = max(m.y2, d->r[i].y2);
++		}
++		d->n = 0;
++	}
++	d->r[d->n++] = m;
++}
++
++/*
++ * This commit's damage, clipped to the panel. Same rules as
++ * drm_atomic_helper_damage_iter_init/next (not exported in this kernel): no
++ * clips blob or a changed source rectangle means the whole plane.
++ */
++static bool t2s_get_damage(struct t2s_drm *t, struct drm_plane_state *old_state,
++			   struct drm_plane_state *state, struct t2s_damage *d)
++{
++	struct drm_rect r, clip = { 0, 0, t->width, t->height };
++	const struct drm_mode_rect *c = drm_plane_get_damage_clips(state);
++	unsigned int i, n = drm_plane_get_damage_clips_count(state);
++
++	d->n = 0;
++	if (!multi_damage) {
++		if (drm_atomic_helper_damage_merged(old_state, state, &r) &&
++		    drm_rect_intersect(&r, &clip))
++			d->r[d->n++] = r;
++		return d->n;
++	}
++	if (!state->crtc || !state->visible)
++		return false;
++	if (!c || !drm_rect_equals(&state->src, &old_state->src)) {
++		d->r[d->n++] = clip;
++		return true;
++	}
++	for (i = 0; i < n; i++) {
++		r.x1 = c[i].x1;
++		r.y1 = c[i].y1;
++		r.x2 = c[i].x2;
++		r.y2 = c[i].y2;
++		if (drm_rect_intersect(&r, &clip))
++			t2s_damage_add(d, &r);
++	}
++	return d->n;
++}
++
+ static void t2s_pipe_update(struct drm_simple_display_pipe *pipe,
+ 			    struct drm_plane_state *old_state)
+ {
+ 	struct t2s_drm *t = to_t2s(pipe->crtc.dev);
+ 	struct drm_plane_state *state = pipe->plane.state;
+ 	struct drm_crtc *crtc = &pipe->crtc;
+-	struct drm_rect rect, clip = { 0, 0, t->width, t->height };
++	struct t2s_damage cur;
++	bool queued = false, sent = false;
++	unsigned int i;
+ 
+-	if (t->on && state->fb &&
+-	    drm_atomic_helper_damage_merged(old_state, state, &rect) &&
+-	    drm_rect_intersect(&rect, &clip)) {
++	if (t->on && state->fb && t2s_get_damage(t, old_state, state, &cur)) {
+ 		/* the previous frame must be on screen before its buffer is reused */
+ 		flush_work(&t->send_work);
+ 
+@@ -610,42 +782,55 @@
+ 			 * The back buffer last got the frame before the previous
+ 			 * one: bring it up to date with both damages.
+ 			 */
+-			struct drm_rect both = rect;
++			struct t2s_damage both = cur;
+ 
+-			both.x1 = min(rect.x1, t->prev_damage.x1);
+-			both.y1 = min(rect.y1, t->prev_damage.y1);
+-			both.x2 = max(rect.x2, t->prev_damage.x2);
+-			both.y2 = max(rect.y2, t->prev_damage.y2);
+-			t2s_copy_rect(t, state->fb, &both, t->back);
+-			t->prev_damage = rect;
++			for (i = 0; i < t->prev_damage.n; i++)
++				t2s_damage_add(&both, &t->prev_damage.r[i]);
++			for (i = 0; i < both.n; i++)
++				t2s_copy_rect(t, state->fb, &both.r[i], t->back);
++			t->rects += both.n;
++			t->prev_damage = cur;
+ 
+ 			t->send_buf = t->back;
+ 			t->back = 1 - t->back;
+-			queue_work(system_highpri_wq, &t->send_work);
++			queued = true;
+ 		} else {
+-			t2s_copy_rect(t, state->fb, &rect, 0);
++			for (i = 0; i < cur.n; i++)
++				t2s_copy_rect(t, state->fb, &cur.r[i], 0);
++			t->rects += cur.n;
+ 			t2s_send_frame(t, 0);
++			sent = true;
+ 		}
+ 	}
+ 
+ 	/*
+ 	 * The client's buffer has been copied, so it may be reused as soon as
+-	 * the flip is "done"; the panel update finishes in the worker. With
+-	 * vblank running the event goes out on the next tick (that is what
+-	 * paces the compositor); if the CRTC is off (modeset commits run this
+-	 * before the enable / after the disable, vblank is off then), or
+-	 * vblank=0, it is sent at once. The vblank reference taken here is
+-	 * dropped by the core when the event is sent.
++	 * the flip is "done". With vblank running and te_sync, a flip that sent
++	 * a frame completes when the frame is latched (t2s_complete_flip, from
++	 * the send worker); other flips, or te_sync=0, go out on the next tick
++	 * (that is what paces the compositor). If the CRTC is off (modeset
++	 * commits run this before the enable / after the disable, vblank is off
++	 * then), or vblank=0, the event is sent at once. The event is stashed
++	 * before the worker is queued so the worker always finds it.
+ 	 */
+ 	if (crtc->state->event) {
+ 		spin_lock_irq(&crtc->dev->event_lock);
+-		if (t->vbl && drm_crtc_vblank_get(crtc) == 0)
+-			drm_crtc_arm_vblank_event(crtc, crtc->state->event);
+-		else
++		if (t->vbl && drm_crtc_vblank_get(crtc) == 0) {
++			if ((queued || sent) && te_sync)
++				t->send_event = crtc->state->event;
++			else
++				drm_crtc_arm_vblank_event(crtc, crtc->state->event);
++		} else {
+ 			drm_crtc_send_vblank_event(crtc, crtc->state->event);
++		}
+ 		crtc->state->event = NULL;
+ 		spin_unlock_irq(&crtc->dev->event_lock);
+ 	}
++
++	if (queued)
++		queue_work(system_highpri_wq, &t->send_work);
++	else if (sent)
++		t2s_complete_flip(t);
+ }
+ 
+ static const struct drm_simple_display_pipe_funcs t2s_pipe_funcs = {
+@@ -815,9 +1000,9 @@
+ 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
+ 	.name = DRIVER_NAME,
+ 	.desc = "DRM on Samsung decon fbdev (Galaxy S21+)",
+-	.date = "20261114",
++	.date = "20261117",
+ 	.major = 1,
+-	.minor = 3,
++	.minor = 4,
+ 	.open = t2s_drm_open,
+ 	.get_vblank_timestamp = t2s_get_vblank_timestamp,
+ 	.fops = &t2s_fops,

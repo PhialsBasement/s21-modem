@@ -1,0 +1,9 @@
+# S21+ (t2s): load the sound card without timer-based scheduling (see daemon.conf.d/50-t2s-audio.conf)
+.ifexists module-udev-detect.so
+.nofail
+unload-module module-alsa-card
+unload-module module-udev-detect
+load-module module-udev-detect tsched=0
+update-sink-proplist alsa_output.platform-sound.HiFi__Speaker__sink device.description="Speakers"
+.fail
+.endif
